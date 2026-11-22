@@ -1,5 +1,5 @@
 const G = 9.80665;
-const APP_VERSION = "v45";
+const APP_VERSION = "v46";
 const LOG_SCHEMA_VERSION = 12;
 const STOP_HOLD_MS = 950;
 const DB_NAME = "moto-gym-ana";
@@ -51,7 +51,7 @@ const IMU_STOP_SPEED_MS = 0.35;
 const RECENT_BRAKE_MS = 3500;
 const BRAKE_STOP_CONTEXT_MS = 8000;
 const IMU_STOP_CANDIDATE_GPS_SPEED_MS = 0.35;
-const IMU_STOP_MAX_BACKDATE_MS = 2000;
+const IMU_STOP_MAX_BACKDATE_MS = 3000;
 const SENSOR_GAP_SEC = 0.5;
 const GPS_MAX_ACCURACY_M = 50;
 const GPS_MAX_SPEED_MS = 90;
@@ -1191,7 +1191,8 @@ function detectEvents(t) {
       const imuCandidateUsable = state.imuStopCandidateAt > 0
         && state.imuStopCandidateAt >= state.startedAt + 1500
         && state.imuStopCandidateAt <= t
-        && Math.abs(state.imuStopCandidateAt - gpsEstimatedAt) <= IMU_STOP_MAX_BACKDATE_MS;
+        && state.imuStopCandidateAt <= gpsEstimatedAt
+        && gpsEstimatedAt - state.imuStopCandidateAt <= IMU_STOP_MAX_BACKDATE_MS;
       const estimatedAt = imuCandidateUsable ? state.imuStopCandidateAt : gpsEstimatedAt;
       const stoppedAt = Math.max(state.startedAt + 1500, estimatedAt || t);
       state.lastStopCandidateAt = stoppedAt;

@@ -1,6 +1,6 @@
 {
-  "generatedAt": "2026-11-16T00:50:17.826Z",
-  "appVersion": "v45",
+  "generatedAt": "2026-11-22T11:14:11.765Z",
+  "appVersion": "v46",
   "softwareGatePassed": true,
   "releaseStatus": "FIELD_VALIDATION_REQUIRED",
   "checks": [
@@ -35,7 +35,7 @@
       "passed": true,
       "exitCode": 0,
       "metrics": {
-        "passed": 17,
+        "passed": 18,
         "failed": 0,
         "scenarios": [
           {
@@ -83,7 +83,12 @@
           {
             "name": "brake-aware-stop-timing",
             "passed": true,
-            "confirmationDelayMs": 916
+            "confirmationDelayMs": 2116
+          },
+          {
+            "name": "strict-stop-no-imu-postdate",
+            "passed": true,
+            "imuPostdateRejectedMs": 167
           },
           {
             "name": "moving-auto-enable-guard",
@@ -270,7 +275,7 @@
     }
   ],
   "acceptance": {
-    "deterministicScenariosPassed": 17,
+    "deterministicScenariosPassed": 18,
     "deterministicScenariosFailed": 0,
     "robustnessTrials": 24,
     "robustnessFalseStarts": 0,
@@ -305,9 +310,9 @@
     "reason": "Automated tests cannot reproduce iOS suspension, real GPS multipath, or mount resonance.",
     "required": [
       "30 seconds stationary with zero false STARTs",
-      "one v45 field smoke run with stationary-position readiness, brake-aware STOP timing, rearm, persistence, and finalized post-STOP diagnostics",
+      "one v46 field smoke run with stationary-position readiness, non-postdating brake-aware STOP timing, rearm, persistence, and finalized post-STOP diagnostics",
       "START latency within 300 ms against video or an observer reference",
-      "the exported run reports appVersion v45, schemaVersion 12, START-time GPS, STOP IMU evidence and timing adjustment, GPS reliability, data quality, pre-start samples, and finalized post-STOP status"
+      "the exported run reports appVersion v46, schemaVersion 12, START-time GPS, STOP IMU evidence and non-positive timing adjustment, GPS reliability, data quality, pre-start samples, and finalized post-STOP status"
     ]
   }
 }

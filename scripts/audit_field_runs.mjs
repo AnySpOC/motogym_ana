@@ -32,7 +32,7 @@ function parseArgs(argv) {
   const options = {
     csv: "",
     json: "",
-    expectedVersion: "v45",
+    expectedVersion: "v46",
     expectedSchema: 12,
     minimumRuns: 3,
     minimumGentleRuns: 1,
@@ -54,7 +54,7 @@ function parseArgs(argv) {
 }
 
 export function auditCsvText(text, options = {}) {
-  const expectedVersion = options.expectedVersion || "v45";
+  const expectedVersion = options.expectedVersion || "v46";
   const expectedSchema = options.expectedSchema || 12;
   const minimumRuns = options.minimumRuns || 3;
   const minimumGentleRuns = options.minimumGentleRuns ?? 1;
@@ -154,7 +154,8 @@ export function auditCsvText(text, options = {}) {
     if (run.stopDetectionMethod.includes("+imu-brake")) {
       if (!Number.isFinite(run.stopImuEvidenceOnsetTimeMs)) reasons.push("STOP_IMU_TIME_MISSING");
       if (!Number.isFinite(run.stopTimingAdjustmentMs)
-        || Math.abs(run.stopTimingAdjustmentMs) > 2000) reasons.push("STOP_IMU_ADJUSTMENT_INVALID");
+        || run.stopTimingAdjustmentMs > 0
+        || run.stopTimingAdjustmentMs < -3000) reasons.push("STOP_IMU_ADJUSTMENT_INVALID");
       if (!Number.isFinite(run.stopBrakeContextMs)
         || run.stopBrakeContextMs > 8000) reasons.push("STOP_BRAKE_CONTEXT_INVALID");
     }

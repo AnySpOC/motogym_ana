@@ -12,7 +12,7 @@ const headers = [
 
 function runRows(id, mode, gpsSpeed, latency, quality = "good", reasons = "", stop = {}) {
   const common = [
-    id, "", "", "", "v45", "12", quality, reasons, mode, gpsSpeed, latency,
+    id, "", "", "", "v46", "12", quality, reasons, mode, gpsSpeed, latency,
     "1000", stop.method || "gps-strict", stop.imuTime || "", stop.adjustment || "0",
     stop.brakeContext || "", "high", "complete", "sensor-window",
   ];
@@ -29,8 +29,8 @@ function runRows(id, mode, gpsSpeed, latency, quality = "good", reasons = "", st
 
 function diagnosticRows(id) {
   return [
-    [id, "event", "NO_START", "", "v45", "12", "diagnostic", "NO_START_DIAGNOSTIC", "", "", "0", "", "", "", "", "", "", "", ""],
-    [id, "sample", "", "prestart", "v45", "12", "diagnostic", "NO_START_DIAGNOSTIC", "", "", "0", "", "", "", "", "", "", "", ""],
+    [id, "event", "NO_START", "", "v46", "12", "diagnostic", "NO_START_DIAGNOSTIC", "", "", "0", "", "", "", "", "", "", "", ""],
+    [id, "sample", "", "prestart", "v46", "12", "diagnostic", "NO_START_DIAGNOSTIC", "", "", "0", "", "", "", "", "", "", "", ""],
   ];
 }
 
@@ -74,5 +74,18 @@ const gapCsv = [
 const gap = auditCsvText(gapCsv);
 assert.equal(gap.passed, false);
 assert.ok(gap.runs[0].reasons.includes("SENSOR_GAP"));
+
+const postdatedStopCsv = [
+  headers,
+  ...runRows("postdated-1", "strong", "0.4", "190", "good", "", {
+    method: "gps-strict+imu-brake",
+    imuTime: "12000",
+    adjustment: "450",
+    brakeContext: "900",
+  }),
+].map((row) => row.join(",")).join("\n");
+const postdatedStop = auditCsvText(postdatedStopCsv, { minimumRuns: 1, minimumGentleRuns: 0 });
+assert.equal(postdatedStop.passed, false);
+assert.ok(postdatedStop.runs[0].reasons.includes("STOP_IMU_ADJUSTMENT_INVALID"));
 
 console.log("field audit tests: OK");

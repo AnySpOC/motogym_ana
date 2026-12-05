@@ -1,5 +1,5 @@
 const G = 9.80665;
-const APP_VERSION = "v46";
+const APP_VERSION = "v47";
 const LOG_SCHEMA_VERSION = 12;
 const STOP_HOLD_MS = 950;
 const DB_NAME = "moto-gym-ana";
@@ -52,6 +52,8 @@ const RECENT_BRAKE_MS = 3500;
 const BRAKE_STOP_CONTEXT_MS = 8000;
 const IMU_STOP_CANDIDATE_GPS_SPEED_MS = 0.35;
 const IMU_STOP_MAX_BACKDATE_MS = 3000;
+const IMU_STOP_MAX_GPS_DELIVERY_MS = 300;
+const STOP_PREVIEW_HOLD_MS = 200;
 const SENSOR_GAP_SEC = 0.5;
 const GPS_MAX_ACCURACY_M = 50;
 const GPS_MAX_SPEED_MS = 90;
@@ -80,6 +82,7 @@ const text = {
   needPermission: "\u8a31\u53ef\u304c\u5fc5\u8981",
   armed: "\u767a\u9032\u5f85\u3061",
   autoPreparing: "\u9759\u6b62\u78ba\u8a8d\u4e2d",
+  creepPreparing: "低速前進を確認中",
   running: "\u8d70\u884c\u4e2d",
   stopCandidate: "\u505c\u6b62\u5019\u88dc\u4e2d",
   stopped: "\u8a08\u6e2c\u5b8c\u4e86",
@@ -228,6 +231,7 @@ const state = {
   stopGpsAccuracyM: null,
   autoReadyCandidateAt: 0,
   autoStartReady: false,
+  autoCreepCandidateAt: 0,
   autoStopCandidate: false,
   zeroSpeedCandidateAt: 0,
   confidence: 0,
@@ -279,6 +283,8 @@ const state = {
   currentRunId: "",
   lastBrakeAt: 0,
   imuStopCandidateAt: 0,
+  imuStopEstimateAt: 0,
+  brakeLowDynamicsAt: 0,
   gpsResyncPending: false,
   lastSensorGapSec: 0,
   lastCheckpointAt: 0,
@@ -495,6 +501,7 @@ function armTimer() {
   state.measurementMode = "auto";
   state.autoReadyCandidateAt = 0;
   state.autoStartReady = false;
+  state.autoCreepCandidateAt = 0;
   state.autoStopCandidate = false;
   state.gpsObservations = [];
   state.gpsStopEvidence = false;
@@ -519,6 +526,8 @@ function armTimer() {
 
 function startRun(mode = "auto", detail = text.startDetail, onsetAt = nowMs(), initialSpeedMs = 0) {
   const detectedAt = nowMs();
+  const creepLeadMs = mode === "auto" && state.autoCreepCandidateAt
+    ? Math.max(0, Math.round(detectedAt - state.autoCreepCandidateAt)) : null;
   const bufferedSamples = mode === "auto"
     ? state.preStartSamples
       .filter((entry) => entry.t >= onsetAt - PRESTART_BUFFER_MS && entry.t < detectedAt)
@@ -537,7 +546,10 @@ function startRun(mode = "auto", detail = text.startDetail, onsetAt = nowMs(), i
   state.strongStartCandidateAt = 0;
   state.startCandidateLastAt = 0;
   state.startCandidateVelocityMs = 0;
+  state.autoCreepCandidateAt = 0;
   state.imuStopCandidateAt = 0;
+  state.imuStopEstimateAt = 0;
+  state.brakeLowDynamicsAt = 0;
   state.autoStopCandidate = false;
   state.gpsObservations = [];
   state.gpsStopEvidence = false;
@@ -561,12 +573,13 @@ function startRun(mode = "auto", detail = text.startDetail, onsetAt = nowMs(), i
   motionModel.zeroSpeed();
   motionModel.setSpeed(state.speedMs);
   setMode("running", text.running);
-  addEvent("START", detail);
+  addEvent("START", creepLeadMs === null ? detail : `${detail} / 低速前進候補 ${creepLeadMs} ms前`);
   Object.assign(state.events[0], {
     timeMs: 0,
     estimatedTimeMs: 0,
     confirmedTimeMs: Math.round(detectedAt - onsetAt),
     decisionLatencyMs: state.startDecisionLatencyMs,
+    creepObservedBeforeConfirmationMs: creepLeadMs,
     detectionMethod: mode === "auto"
       ? (detail.includes("緩発進") ? "gentle" : "strong")
       : "manual",
@@ -722,7 +735,7 @@ function handleMotionSample(sample) {
   state.confidence = estimateConfidence({ ...sample, longG: calibrated.longG, latG: calibrated.latG, yawRate: calibrated.yawRate }, dt);
 
   if (state.mode === "armed" && state.autoMeasurementEnabled) storePreStartSample(t, sampleIntervalSec);
-  detectEvents(t);
+  detectEvents(t, sampleIntervalSec);
   capturePostStopSamples(t, sampleIntervalSec);
   if (state.mode === "running") {
     storeSample(t);
@@ -1078,7 +1091,7 @@ function estimateConfidence(sample, dt) {
   return Math.round(((hasMotion ? 0.45 : 0) + (cadence ? 0.3 : 0) + (attitude ? 0.25 : 0)) * 100);
 }
 
-function detectEvents(t) {
+function detectEvents(t, sampleIntervalSec) {
   const profile = currentProfile();
   const gentleStartG = gentleStartThreshold(profile);
   if (state.autoMeasurementEnabled && state.mode === "armed") {
@@ -1087,17 +1100,21 @@ function detectEvents(t) {
       && Math.abs(state.yawRate) < profile.stationaryYawRate;
     const gpsFresh = hasFreshGps();
     const gpsStopped = gpsFresh && gpsReadyEvidence(t).confirmed;
+    if (gpsFresh && gpsCreepEvidence(t)) state.autoCreepCandidateAt ||= t;
+    else state.autoCreepCandidateAt = 0;
+    const waitingLabel = state.autoCreepCandidateAt ? text.creepPreparing : text.armed;
     if (!state.autoStartReady) {
       if (lowDynamics && gpsStopped) {
         state.autoReadyCandidateAt ||= t;
         if (t - state.autoReadyCandidateAt >= AUTO_READY_HOLD_MS) {
           state.autoStartReady = true;
-          setMode("armed", text.armed);
+          setMode("armed", waitingLabel);
           addEvent("READY", "\u9759\u6b62\u78ba\u8a8d\u5b8c\u4e86");
         }
       } else {
         state.autoReadyCandidateAt = 0;
-        setMode("armed", !gpsFresh ? text.gpsStandstill : text.autoPreparing);
+        setMode("armed", !gpsFresh ? text.gpsStandstill
+          : state.autoCreepCandidateAt ? text.creepPreparing : text.autoPreparing);
       }
       state.startCandidateAt = 0;
       state.strongStartCandidateAt = 0;
@@ -1105,6 +1122,7 @@ function detectEvents(t) {
       state.startCandidateVelocityMs = 0;
       return;
     }
+    if (elements.rideState.textContent !== waitingLabel) setMode("armed", waitingLabel);
     if (!gpsFresh || (state.gpsSpeedMs >= GPS_STOP_SPEED_MS && !state.startCandidateAt)) {
       state.autoStartReady = false;
       state.autoReadyCandidateAt = 0;
@@ -1168,24 +1186,46 @@ function detectEvents(t) {
   const recentlyBraked = state.lastBrakeAt > 0 && t - state.lastBrakeAt < RECENT_BRAKE_MS;
   const brakeContextMs = state.lastBrakeAt > 0 ? t - state.lastBrakeAt : null;
   const hasBrakeContext = Number.isFinite(brakeContextMs) && brakeContextMs <= BRAKE_STOP_CONTEXT_MS;
+  if (!lowDynamics || !hasBrakeContext || sampleIntervalSec > SENSOR_GAP_SEC) {
+    state.brakeLowDynamicsAt = 0;
+    state.imuStopCandidateAt = 0;
+    state.imuStopEstimateAt = 0;
+  }
+  if (lowDynamics && hasBrakeContext) state.brakeLowDynamicsAt ||= t;
   const candidateSpeedLow = gpsFresh
     ? state.gpsSpeedMs <= IMU_STOP_CANDIDATE_GPS_SPEED_MS
     : state.speedMs <= IMU_STOP_SPEED_MS;
   if (lowDynamics && hasBrakeContext && candidateSpeedLow) {
-    state.imuStopCandidateAt ||= t;
-  } else if (!lowDynamics || !hasBrakeContext || !candidateSpeedLow) {
+    if (!state.imuStopCandidateAt) {
+      state.imuStopCandidateAt = t;
+      const lastObservation = state.gpsObservations.at(-1);
+      const directFix = gpsFresh && state.gpsSource === "sensor"
+        && lastObservation?.receivedAt === state.gpsReceivedAt
+        && lastObservation.timestamp === state.gpsTimestampMs;
+      const gapMs = t - state.gpsReceivedAt + state.gpsAgeMs;
+      // A delayed low-speed fix may date the stop only inside continuous low motion.
+      state.imuStopEstimateAt = directFix && gapMs > 0 && gapMs <= IMU_STOP_MAX_GPS_DELIVERY_MS
+        ? Math.min(t, Math.max(state.brakeLowDynamicsAt, t - gapMs))
+        : t;
+    }
+  } else {
     state.imuStopCandidateAt = 0;
+    state.imuStopEstimateAt = 0;
   }
   const imuStopped = !gpsFresh && state.speedMs < IMU_STOP_SPEED_MS && recentlyBraked;
   const nearStopped = lowDynamics && (gpsStopped || imuStopped);
   const canAutoStop = state.autoMeasurementEnabled
     && state.measurementMode === "auto"
     && nowMs() - state.startedAt > 1500;
+  const showStopCandidate = canAutoStop && (nearStopped || (
+    gpsFresh && recentlyBraked && state.imuStopCandidateAt > 0
+    && t - state.imuStopCandidateAt >= STOP_PREVIEW_HOLD_MS
+  ));
+  if (state.autoStopCandidate !== showStopCandidate) {
+    state.autoStopCandidate = showStopCandidate;
+    setMode("running", showStopCandidate ? text.stopCandidate : text.running);
+  }
   if (nearStopped && canAutoStop) {
-    if (!state.autoStopCandidate) {
-      state.autoStopCandidate = true;
-      setMode("running", text.stopCandidate);
-    }
     if (gpsStopped) {
       const gpsEstimatedAt = gpsStop.method === "strict" ? gpsStop.onsetAt : t;
       const imuCandidateUsable = state.imuStopCandidateAt > 0
@@ -1193,14 +1233,16 @@ function detectEvents(t) {
         && state.imuStopCandidateAt <= t
         && state.imuStopCandidateAt <= gpsEstimatedAt
         && gpsEstimatedAt - state.imuStopCandidateAt <= IMU_STOP_MAX_BACKDATE_MS;
-      const estimatedAt = imuCandidateUsable ? state.imuStopCandidateAt : gpsEstimatedAt;
+      const estimatedAt = imuCandidateUsable
+        ? Math.max(state.imuStopEstimateAt, state.startedAt + 1500, gpsEstimatedAt - IMU_STOP_MAX_BACKDATE_MS)
+        : gpsEstimatedAt;
       const stoppedAt = Math.max(state.startedAt + 1500, estimatedAt || t);
       state.lastStopCandidateAt = stoppedAt;
       stopRun(text.stopHold, stoppedAt, "STOP", {
         method: `gps-${gpsStop.method}${imuCandidateUsable ? "+imu-brake" : ""}`,
         evidenceOnsetAt: gpsStop.onsetAt,
-        imuEvidenceOnsetAt: imuCandidateUsable ? state.imuStopCandidateAt : null,
-        timingAdjustmentMs: imuCandidateUsable ? state.imuStopCandidateAt - gpsEstimatedAt : 0,
+        imuEvidenceOnsetAt: imuCandidateUsable ? estimatedAt : null,
+        timingAdjustmentMs: imuCandidateUsable ? estimatedAt - gpsEstimatedAt : 0,
         brakeContextMs: hasBrakeContext ? brakeContextMs : null,
       });
     } else {
@@ -1214,10 +1256,6 @@ function detectEvents(t) {
     }
   } else {
     state.lastStopCandidateAt = 0;
-    if (state.autoStopCandidate) {
-      state.autoStopCandidate = false;
-      setMode("running", text.running);
-    }
   }
 }
 
@@ -1583,6 +1621,8 @@ function resetLiveSensorValues(preserveMotionFilter = false) {
   state.lastStopCandidateAt = 0;
   state.lastBrakeAt = 0;
   state.imuStopCandidateAt = 0;
+  state.imuStopEstimateAt = 0;
+  state.brakeLowDynamicsAt = 0;
   state.startCandidateAt = 0;
   state.strongStartCandidateAt = 0;
   state.startCandidateLastAt = 0;
@@ -1590,6 +1630,7 @@ function resetLiveSensorValues(preserveMotionFilter = false) {
   state.startDecisionLatencyMs = 0;
   state.autoReadyCandidateAt = 0;
   state.autoStartReady = false;
+  state.autoCreepCandidateAt = 0;
   state.autoStopCandidate = false;
   state.gpsResyncPending = false;
   state.gpsObservations = [];
@@ -1714,6 +1755,23 @@ function gpsReadyEvidence(t = nowMs()) {
   };
 }
 
+function gpsCreepEvidence(t) {
+  const samples = state.gpsObservations.slice(-3);
+  if (samples.length < 3) return false;
+  const [a, b, c] = samples;
+  return samples.every(s => s.source === "sensor" && s.accuracy <= 15)
+    && c.receivedAt === state.gpsReceivedAt
+    && c.timestamp === state.gpsTimestampMs
+    && t - c.receivedAt <= 1500
+    && c.timestamp > 1_000_000_000_000
+    && Date.now() - c.timestamp >= 0 && Date.now() - c.timestamp <= 1500
+    && b.timestamp - a.timestamp >= 200 && b.timestamp - a.timestamp <= 1600
+    && c.timestamp - b.timestamp >= 200 && c.timestamp - b.timestamp <= 1600
+    && b.speedMs >= 0.15 && b.speedMs - a.speedMs >= 0.04
+    && c.speedMs - b.speedMs >= 0.04 && c.speedMs - a.speedMs >= 0.25
+    && c.speedMs < GPS_STOP_SPEED_MS;
+}
+
 function gpsStopEvidence(t = nowMs()) {
   const empty = { confirmed: false, method: "", onsetAt: 0, count: 0, dwellMs: 0, displacementM: null };
   if (!hasFreshGps() || state.gpsSpeedMs >= GPS_STOP_SPEED_MS) {
@@ -1835,6 +1893,7 @@ function onGpsPosition(position) {
       receivedAt: state.gpsReceivedAt,
       timestamp,
       speedMs,
+      source: state.gpsSource,
       latitude: coords.latitude,
       longitude: coords.longitude,
       accuracy,
@@ -1870,7 +1929,8 @@ function render() {
   elements.longG.textContent = `${state.longG.toFixed(2)} g`;
   elements.latG.textContent = `${state.latG.toFixed(2)} g`;
   elements.speed.textContent = `${(state.speedMs * 3.6).toFixed(1)} km/h`;
-  elements.bank.textContent = `${state.bankDeg.toFixed(0)} deg`;
+  elements.bank.textContent = !state.sensorEnabled || !state.forwardAxis ? "—"
+    : `${state.bankDeg > 0 ? "右 " : state.bankDeg < 0 ? "左 " : ""}${Math.abs(state.bankDeg).toFixed(0)}°`;
   elements.yaw.textContent = `${state.yawRate.toFixed(0)} deg/s`;
   elements.confidence.textContent = `${state.confidence}%`;
   elements.gVariance.textContent = `${state.longGVariance.toFixed(4)} / ${state.latGVariance.toFixed(4)}`;
@@ -1955,11 +2015,12 @@ function renderPreflight() {
     ? "端末保存: 利用不可"
     : (snapshot.storagePersisted ? "端末保存: 永続化" : "端末保存: 利用可");
   setReadiness(elements.readyStorage, snapshot.storageAvailable ? "ready" : "error", storageLabel);
-  const timingReady = state.mode === "running" || snapshot.autoStartReady;
+  const timingReady = state.mode === "running" || (snapshot.autoStartReady && !state.autoCreepCandidateAt);
   const timingLabel = state.mode === "running"
     ? "自動計測: 計測中"
     : (state.mode === "armed"
-      ? `自動計測: ${snapshot.autoStartReady ? "発進待ち完了" : "静止GPS確認中"}`
+      ? `自動計測: ${state.autoCreepCandidateAt ? text.creepPreparing
+        : snapshot.autoStartReady ? "発進待ち完了" : "静止GPS確認中"}`
       : "自動計測: 未待機");
   setReadiness(elements.readyTiming, timingReady ? "ready" : "waiting", timingLabel);
 
@@ -2694,16 +2755,79 @@ function renderHistory() {
         </label>
         <div>
           <strong>${formatTime(run.durationMs)} <span class="data-quality ${quality.status}" title="${escapeHtml(quality.reasons.join(", "))}">${qualityLabel}${qualityScore}</span></strong>
-          <small>${escapeHtml(date)} / ${runStatus}${startAudit}${stopAudit} / max ${run.summary.maxSpeedKmh.toFixed(1)} km/h / bank ${run.summary.maxBankDegAbs.toFixed(0)} deg / ${run.summary.sampleCount} samples</small>
+          <small>${escapeHtml(date)} / ${runStatus}${startAudit}${stopAudit} / max ${run.summary.maxSpeedKmh.toFixed(1)} km/h / ${run.summary.sampleCount} samples</small>
         </div>
         <div class="history-actions">
           <button type="button" data-action="csv" data-run="${escapeHtml(run.id)}">CSV</button>
           <button type="button" data-action="json" data-run="${escapeHtml(run.id)}">JSON</button>
         </div>
+        ${run.summary?.status === "no-start" ? "" : `<details class="bank-review" data-bank-run="${escapeHtml(run.id)}">
+          <summary>推定バンク角</summary>
+          <div class="bank-review-body"></div>
+        </details>`}
       </article>`;
     })
     .join("");
   syncHistorySelectionControls();
+}
+
+function buildBankReview(run) {
+  const duration = run.durationMs;
+  if (!Number.isFinite(duration) || duration <= 0) return null;
+  let left = 0, right = 0, segment = 0, previous = null;
+  const buckets = new Map();
+  for (const sample of run.samples || []) {
+    const { timeMs, bankDeg, phase } = sample;
+    if (phase === "prestart" || phase === "poststop" || !Number.isFinite(timeMs)
+      || timeMs < 0 || timeMs > duration) continue;
+    if (sample.forwardAxisLocked !== true || !Number.isFinite(bankDeg)) {
+      previous = null;
+      continue;
+    }
+    if (previous === null || timeMs <= previous || timeMs - previous > SENSOR_GAP_SEC * 1000) segment++;
+    previous = timeMs;
+    left = Math.max(left, -bankDeg);
+    right = Math.max(right, bankDeg);
+    const bin = Math.floor(timeMs / duration * 240);
+    const point = { timeMs, bankDeg, segment };
+    const bucket = buckets.get(bin);
+    if (!bucket) buckets.set(bin, { min: point, max: point });
+    else {
+      if (bankDeg < bucket.min.bankDeg) bucket.min = point;
+      if (bankDeg > bucket.max.bankDeg) bucket.max = point;
+    }
+  }
+  if (!buckets.size) return null;
+  const scale = Math.max(10, Math.ceil(Math.max(left, right) / 10) * 10);
+  const points = [...buckets.values()].flatMap(({ min, max }) => min === max ? [min] : [min, max])
+    .sort((a, b) => a.timeMs - b.timeMs);
+  let last = null;
+  const path = points.map(point => {
+    const x = 39 + point.timeMs / duration * 442;
+    const y = 78 - point.bankDeg / scale * 58;
+    const join = last?.segment === point.segment;
+    last = point;
+    // An isolated sample is drawn as a short dash; missing data is never connected.
+    return `${join ? "L" : "M"}${x.toFixed(1)} ${y.toFixed(1)}${join ? "" : "h0.5"}`;
+  }).join(" ");
+  return { left, right, scale, path };
+}
+
+function renderBankReview(run) {
+  const review = buildBankReview(run);
+  if (!review) return "<p>推定バンク角を表示できる記録がありません。</p>";
+  const { left, right, scale, path } = review;
+  return `<div class="bank-extrema"><span>左最大 <strong>${left.toFixed(1)}°</strong></span>
+    <span>右最大 <strong>${right.toFixed(1)}°</strong></span></div>
+    <svg class="bank-chart" viewBox="0 0 500 165" role="img" aria-label="推定バンク角の推移。上が右、下が左">
+      <path class="bank-grid" d="M39 20H481 M39 78H481 M39 136H481"/>
+      <text x="34" y="24" text-anchor="end">右${scale}°</text>
+      <text x="34" y="82" text-anchor="end">0°</text>
+      <text x="34" y="140" text-anchor="end">左${scale}°</text>
+      <text x="39" y="157">0 s</text>
+      <text x="481" y="157" text-anchor="end">${(run.durationMs / 1000).toFixed(1)} s</text>
+      <path class="bank-series" d="${path}"/>
+    </svg>`;
 }
 
 function selectedRuns() {
@@ -3095,6 +3219,13 @@ elements.historyList.addEventListener("click", (event) => {
   if (!button) return;
   exportStoredRun(button.dataset.run, button.dataset.action);
 });
+elements.historyList.addEventListener("toggle", (event) => {
+  const detail = event.target;
+  if (!detail.open || !detail.dataset.bankRun) return;
+  const body = detail.querySelector(".bank-review-body");
+  const run = state.savedRuns.find((item) => item.id === detail.dataset.bankRun);
+  if (run && body && !body.firstChild) body.innerHTML = renderBankReview(run);
+}, true);
 
 document.addEventListener("visibilitychange", handleAppBackground);
 window.addEventListener("pagehide", handleAppBackground);

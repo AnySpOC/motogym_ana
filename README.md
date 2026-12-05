@@ -382,18 +382,57 @@ Open the generated `https://...ngrok-free.app` URL on iPhone Safari, then tap:
 5. Provide a fresh zero-speed GPS observation, or tap `計測停止`
 6. Export CSV or JSON after the run
 
-For the v46 field smoke gate, select one automatic run in the history and export
+For the v47 field smoke gate, select one automatic run in the history and export
 one `選択CSV`. Audit it with:
 
 ```powershell
 npm run audit:field -- --csv "C:\path\to\gym-ana-selected.csv"
 ```
 
-The audit checks v46/schema 12, START and STOP, pre-start and finalized post-STOP
+The audit checks v47/schema 12, START and STOP, pre-start and finalized post-STOP
 samples, data quality, START/STOP decision latency and method, GPS reliability,
-and at least one gentle launch for a normal multi-run gate. For the single v46
+and at least one gentle launch for a normal multi-run gate. For the single v47
 logging smoke run, pass `--minimum-runs 1 --minimum-gentle-runs 0`. `NO_START`
 diagnostics are reported separately and do not count as failed runs.
+
+For local video validation, use `node scripts/score_visual_stop.mjs EVENTS.json LABELS.json CLOCK_TOLERANCE_SEC`.
+The events manifest contains `id`, `kind`, `set`, `zero` (UTC epoch milliseconds),
+`appSec` and `gpsSec` (both relative to video zero). The scorer joins manually
+labeled video time ranges, expands them by the supplied clock tolerance, and
+reports development and holdout separately. It declares a winner only when the
+absolute error is more than 100 ms better across the entire reference range.
+Use `--allow-provisional` only for exploratory checks. Keep manifests, labels
+and scoring output derived from field recordings outside the public repository.
+
+To evaluate an experimental IMU-first stop timestamp without changing app
+behavior, run `node scripts/replay_imu_stop.mjs EVENTS.json LABELS.json LOG.csv [...]`.
+It uses directly reported GPS velocity at the fix time as an anchor, integrates
+recorded longitudinal G, and evaluates the timestamp against the saved STOP.
+This only replays the timestamp within the recorded run, not the live STOP
+state machine or false-stop rate. Development and holdout are reported separately.
+
+`node scripts/analyze_brake_observations.mjs EVENTS.json STATIONARY_WINDOWS.json LOG.csv [...]`
+compares integrated longitudinal acceleration with GPS speed changes at the
+original fix times. Stationary windows are video-relative `{id, videoRangeSec}`
+records, not event transition labels. The residual estimated after STOP is
+diagnostic only; do not use it to fit or score an earlier STOP in the same run.
+
+`node scripts/replay_creep_start.mjs EVENTS.json LABELS.json LOG.csv [...]`
+explores correcting an already recorded START from earlier rising direct GPS
+fixes and IMU activity. It cannot detect a missed START; compare both endpoint
+and whole-run error before adopting any correction. A day used to design this
+hypothesis is not independent validation, regardless of its manifest label.
+
+`node scripts/replay_paired_timing.mjs EVENTS.json LABELS.json LOG.csv [...]`
+replays that START hypothesis alongside an earlier STOP estimate based on
+continuous quiet IMU after braking and low-speed GPS support. It preserves the
+recorded STOP and the 3-second cap as preconditions and only tests the saved
+timestamp, not live detection. Its scores are exploratory, never release approval.
+
+`node scripts/replay_ekf_timing.mjs EVENTS.json LABELS.json LOG.csv [...]`
+adds the same sustained EKF speed check to both GPS arrival-time and fix-time
+replays. It can confirm or reject existing timestamp candidates but cannot
+recover a missed event or measure the live false-detection rate.
 
 ## Safety
 

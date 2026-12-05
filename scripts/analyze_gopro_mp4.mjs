@@ -3,6 +3,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
+import { pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
@@ -780,7 +781,16 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error(error?.stack || error);
-  process.exitCode = 1;
-});
+export { embeddedGpsVideoStart, findStreams, gpsSpeedSamples, numericVector };
+
+export async function readGoproStreams(mp4Path, streams) {
+  const extracted = await gpmfExtract(streamMp4(mp4Path, percent => console.error(`  ${percent}%`)));
+  return findStreams(await goproTelemetry(extracted, { stream: streams, repeatSticky: true, tolerant: true }));
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((error) => {
+    console.error(error?.stack || error);
+    process.exitCode = 1;
+  });
+}

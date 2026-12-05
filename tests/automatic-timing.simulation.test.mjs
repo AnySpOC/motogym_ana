@@ -35,6 +35,34 @@ function launch(harness, vector = [0, 0.28, 0], gravity = [0, 0, 1]) {
 {
   const harness = createSimulationHarness();
   calibrateStationary(harness);
+  armAtStandstill(harness);
+  const feed = speed => {
+    harness.gps(speed);
+    harness.runFor(400);
+  };
+  [0.2, 0.2, 0.2].forEach(feed);
+  assert.equal(harness.api.state.autoCreepCandidateAt, 0, "steady low-speed GPS is not rising evidence");
+  [0.2, 0.37, 0.56].forEach(feed);
+  assert.ok(harness.api.state.autoCreepCandidateAt > 0);
+  assert.equal(harness.elements.get("#rideState").textContent, "低速前進を確認中");
+  assert.match(harness.elements.get("#readyTiming").textContent, /低速前進/);
+  assert.equal(harness.api.state.mode, "armed");
+  assert.equal(harness.api.state.currentRunId, "", "creep evidence alone must not start the timer");
+  feed(0);
+  assert.equal(harness.api.state.autoCreepCandidateAt, 0, "candidate clears at standstill");
+  [0.2, 0.37, 0.56].forEach(feed);
+  assert.ok(harness.api.state.autoCreepCandidateAt > 0);
+  launch(harness);
+  const start = harness.api.state.events.find(event => event.type === "START");
+  assert.ok(start.creepObservedBeforeConfirmationMs > 0);
+  assert.match(start.detail, /低速前進候補/);
+  assert.equal(start.estimatedTimeMs, 0);
+  record("creep-observed-without-changing-start");
+}
+
+{
+  const harness = createSimulationHarness();
+  calibrateStationary(harness);
   assert.equal(harness.api.state.calibrationCompleted, true);
   harness.gps(0);
   harness.api.enableAutoMeasurement();
@@ -174,7 +202,7 @@ function launch(harness, vector = [0, 0.28, 0], gravity = [0, 0, 1]) {
   });
 }
 
-{
+for (const gpsDeliveryMs of [0, 150, 350]) {
   const harness = createSimulationHarness();
   calibrateStationary(harness);
   armAtStandstill(harness);
@@ -184,14 +212,28 @@ function launch(harness, vector = [0, 0.28, 0], gravity = [0, 0, 1]) {
     gpsEveryMs: 250,
     gpsSpeed: 1.5,
   });
-  harness.gps(0.3);
-  harness.runFor(200);
+  harness.runFor(700);
+  harness.gps(0.3, { timestampOffsetMs: -gpsDeliveryMs });
+  harness.step();
   const imuCandidateAt = harness.api.state.imuStopCandidateAt;
+  const startedAt = harness.api.state.startedAt;
   assert.ok(imuCandidateAt > 0, "low dynamics after braking must create an IMU STOP candidate");
+  const expectedAdvance = gpsDeliveryMs === 150 ? 150 + harness.dtMs : gpsDeliveryMs === 0 ? harness.dtMs : 0;
+  assert.ok(Math.abs(imuCandidateAt - harness.api.state.imuStopEstimateAt - expectedAdvance) < 1,
+    `GPS delivery ${gpsDeliveryMs}: expected ${expectedAdvance}, got ${imuCandidateAt - harness.api.state.imuStopEstimateAt}`);
+  assert.equal(harness.api.state.mode, "running", "a single low-speed fix must not confirm STOP");
+  let previewAt = null;
   while (harness.api.state.mode === "running" && harness.clock - imuCandidateAt < 3500) {
     if (Math.round(harness.clock - imuCandidateAt) % 300 < harness.dtMs) harness.gps(0.3);
     harness.step();
+    if (previewAt === null && harness.api.state.autoStopCandidate) {
+      previewAt = harness.clock;
+      assert.equal(harness.api.state.mode, "running");
+      assert.equal(harness.elements.get("#rideState").textContent, "\u505c\u6b62\u5019\u88dc\u4e2d");
+      assert.equal(harness.savedRuns().length, 0);
+    }
   }
+  assert.ok(previewAt !== null && previewAt - imuCandidateAt >= 199 && previewAt - imuCandidateAt <= 220);
   assert.equal(harness.api.state.mode, "armed", "GPS must confirm the brake-aware STOP candidate");
   await harness.flushStorage();
   const run = harness.savedRuns()[0];
@@ -202,11 +244,40 @@ function launch(harness, vector = [0, 0.28, 0], gravity = [0, 0, 1]) {
   assert.ok(run.diagnostics.stopTimingAdjustmentMs >= -3000);
   assert.ok(run.diagnostics.stopBrakeContextMs <= 8000);
   assert.equal(stopEvent.estimatedTimeMs, run.diagnostics.stopImuEvidenceOnsetTimeMs);
+  assert.ok(Math.abs(stopEvent.estimatedTimeMs - (imuCandidateAt - expectedAdvance - startedAt)) < 2);
   assert.ok(stopEvent.confirmedTimeMs - stopEvent.estimatedTimeMs >= 1800,
     "GPS confirmation must preserve the earlier IMU timing estimate");
-  record("brake-aware-stop-timing", {
+  record(gpsDeliveryMs ? `brake-aware-stop-gps-delivery-${gpsDeliveryMs}` : "brake-aware-stop-timing", {
     confirmationDelayMs: stopEvent.confirmedTimeMs - stopEvent.estimatedTimeMs,
+    fixTimeAdvanceMs: Math.round(expectedAdvance),
+    previewLeadMs: Math.round(startedAt + stopEvent.confirmedTimeMs - previewAt),
   });
+}
+
+{
+  const harness = createSimulationHarness();
+  calibrateStationary(harness);
+  armAtStandstill(harness);
+  launch(harness);
+  harness.runFor(1200, () => ({}), { gpsEveryMs: 400, gpsSpeed: 5 });
+  harness.runFor(500, () => ({ rawY: -0.18 }), { gpsEveryMs: 250, gpsSpeed: 1.5 });
+  harness.runFor(400);
+  harness.gps(0.3);
+  harness.runFor(100);
+  assert.equal(harness.api.state.autoStopCandidate, false, "a brief slowdown must not show a stop preview");
+  harness.runFor(200);
+  assert.equal(harness.api.state.autoStopCandidate, true);
+  const previewTimer = Number(harness.elements.get("#timer").textContent);
+  harness.runFor(100);
+  assert.ok(Number(harness.elements.get("#timer").textContent) > previewTimer, "the timer keeps running");
+  harness.gps(2);
+  harness.step();
+  assert.equal(harness.api.state.autoStopCandidate, false);
+  assert.equal(harness.elements.get("#rideState").textContent, "\u8d70\u884c\u4e2d");
+  assert.equal(harness.api.state.mode, "running");
+  await harness.flushStorage();
+  assert.equal(harness.savedRuns().length, 0);
+  record("stop-preview-cancels-without-saving");
 }
 
 {
@@ -350,7 +421,7 @@ function launch(harness, vector = [0, 0.28, 0], gravity = [0, 0, 1]) {
   assert.ok(preStartSamples.length >= 250, "the saved run must include about five seconds before START");
   assert.ok(Math.min(...preStartSamples.map((sample) => sample.timeMs)) <= -4900);
   assert.ok(Math.min(...preStartSamples.map((sample) => sample.timeMs)) >= -5050);
-  assert.equal(firstRun.appVersion, "v46");
+  assert.equal(firstRun.appVersion, "v47");
   assert.equal(firstRun.schemaVersion, 12);
   assert.ok(firstRun.quality.metrics.startDecisionLatencyMs > 0);
   assert.ok(["good", "review"].includes(firstRun.quality.status));

@@ -445,6 +445,55 @@ button.danger:not(:disabled) {
   min-height: 38px;
 }
 
+.bank-review {
+  grid-column: 2 / -1;
+  min-width: 0;
+  padding-bottom: 8px;
+}
+
+.bank-review summary {
+  color: var(--muted);
+  cursor: pointer;
+  padding: 6px 0;
+}
+
+.bank-extrema {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 28px;
+  font-variant-numeric: tabular-nums;
+}
+
+.bank-extrema strong {
+  display: inline;
+}
+
+.bank-chart {
+  display: block;
+  width: 100%;
+  max-width: 680px;
+  height: auto;
+}
+
+.bank-chart text {
+  fill: var(--muted);
+  font-size: 11px;
+}
+
+.bank-chart path {
+  fill: none;
+}
+
+.bank-grid {
+  stroke: var(--line);
+}
+
+.bank-series {
+  stroke: var(--green);
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+
 @media (max-width: 820px) {
   .hero,
   .timer-panel,

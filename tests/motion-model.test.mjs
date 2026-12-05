@@ -57,11 +57,28 @@ source += `\nglobalThis.testApi = {
   calibrateAndProjectSample, motionModel, runToCsv, runsToCsv,
   handleAppBackground, evaluateCalibration, currentProfile, deriveGravityVector,
   coordinatedTurnErrorDeg, buildRun, assessRunQuality,
-  parseRunBackup, backupDocument, formatBytes
+  parseRunBackup, backupDocument, formatBytes, buildBankReview
 };\n`;
 vm.runInNewContext(source, sandbox, { filename: "app.js" });
 
 const api = sandbox.testApi;
+const bankReview = api.buildBankReview({ durationMs: 1500, samples: [
+  { timeMs: -1, bankDeg: 80, forwardAxisLocked: true, phase: "prestart" },
+  { timeMs: 0, bankDeg: 60, forwardAxisLocked: false },
+  { timeMs: 50, bankDeg: -24, forwardAxisLocked: true },
+  { timeMs: 80, bankDeg: 12, forwardAxisLocked: true },
+  { timeMs: 950, bankDeg: 19, forwardAxisLocked: true },
+  { timeMs: 1500, bankDeg: 90, forwardAxisLocked: true, phase: "poststop" },
+] });
+assert.equal(bankReview.left, 24);
+assert.equal(bankReview.right, 19);
+assert.equal((bankReview.path.match(/M/g) || []).length, 2, "do not bridge sensor gaps");
+assert.ok(bankReview.path.includes("L"));
+assert.equal(api.buildBankReview({ durationMs: 100, samples: [{ timeMs: 50, bankDeg: 0 }] }), null);
+const longBankReview = api.buildBankReview({ durationMs: 250000,
+  samples: Array.from({ length: 2501 }, (_, i) => ({ timeMs: i * 100, bankDeg: 5, forwardAxisLocked: true })),
+});
+assert.equal((longBankReview.path.match(/M/g) || []).length, 1, "plot compression is not a sensor gap");
 api.motionModel.reset();
 const outlierEstimate = api.motionModel.updateGpsSpeed(90, 5, false);
 assert.equal(outlierEstimate.gpsInnovationClipped, true, "extreme GPS innovation must be clipped");
@@ -605,7 +622,7 @@ assert.match(api.runToCsv(goodRun).split("\n")[0],
 
 const backup = api.backupDocument([goodRun, goodRun]);
 assert.equal(backup.backupVersion, 1);
-assert.equal(backup.appVersion, "v46");
+assert.equal(backup.appVersion, "v47");
 assert.equal(backup.schemaVersion, 12);
 const parsedBackup = api.parseRunBackup(JSON.stringify(backup));
 assert.equal(parsedBackup.runs.length, 1, "duplicate IDs inside one backup must not overwrite twice");

@@ -96,7 +96,8 @@ function loadCsv(file, suppliedLines = null) {
     const t = startMs + timeMs;
     if (cells[index.section] === "event") {
       if (["START", "STOP", "INTERRUPT"].includes(cells[index.type])) {
-        events.push({ type: cells[index.type], detail: cells[index.detail] || "", t });
+        events.push({ type: cells[index.type], detail: cells[index.detail] || "", t,
+          confirmedTimeMs: number(cells, index, "stop_confirmed_time_ms") });
       }
       continue;
     }
@@ -112,6 +113,8 @@ function loadCsv(file, suppliedLines = null) {
       t,
       timeMs,
       phase: cells[index.phase] || "running",
+      autoStartReady: cells[index.auto_start_ready] === "1",
+      motionColumnsValid: ["long_g", "lat_g", "yaw_rate"].every(key => number(cells, index, key) !== null),
       longG: number(cells, index, "long_g") || 0,
       latG: number(cells, index, "lat_g") || 0,
       vibrationG: number(cells, index, "vibration_g") || 0,
@@ -130,6 +133,7 @@ function loadCsv(file, suppliedLines = null) {
       latitude: number(cells, index, "latitude"),
       longitude: number(cells, index, "longitude"),
       gpsTimestamp: explicitGpsTimestamp ?? (gpsSpeedKmh === null ? null : generatedGpsTimestamp),
+      gpsFixRelativeMs: explicitGpsTimestamp === null ? null : explicitGpsTimestamp - startMs,
       gpsAgeMs: number(cells, index, "gps_age_ms"),
       gpsStopEvidence: cells[index.gps_stop_evidence] === "1",
       gpsStopObservationCount: number(cells, index, "gps_stop_observation_count"),

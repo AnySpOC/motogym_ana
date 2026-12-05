@@ -140,7 +140,8 @@ export function createSimulationHarness({ sampleHz = 60 } = {}) {
     enableAutoMeasurement, disableAutoMeasurement,
     startManualMeasurement, stopManualMeasurement,
     handleMotionSample, onGpsPosition, handleAppBackground,
-    currentProfile, render, recoverStorage, getSaveQueue: () => runSaveQueue
+    currentProfile, render, recoverStorage, getSaveQueue: () => runSaveQueue,
+    createMotionEkf: () => new MotionEkf()
   };\n`;
   vm.runInNewContext(source, sandbox, { filename: "app.js" });
 

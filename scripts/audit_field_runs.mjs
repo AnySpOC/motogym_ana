@@ -32,7 +32,7 @@ function parseArgs(argv) {
   const options = {
     csv: "",
     json: "",
-    expectedVersion: "v46",
+    expectedVersion: "v47",
     expectedSchema: 12,
     minimumRuns: 3,
     minimumGentleRuns: 1,
@@ -54,7 +54,7 @@ function parseArgs(argv) {
 }
 
 export function auditCsvText(text, options = {}) {
-  const expectedVersion = options.expectedVersion || "v46";
+  const expectedVersion = options.expectedVersion || "v47";
   const expectedSchema = options.expectedSchema || 12;
   const minimumRuns = options.minimumRuns || 3;
   const minimumGentleRuns = options.minimumGentleRuns ?? 1;

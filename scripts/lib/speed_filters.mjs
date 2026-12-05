@@ -326,4 +326,64 @@ function replayParticleFilter(samples, config = {}) {
   });
 }
 
-export { replayBiasEkf, replayParticleFilter, replayTimestampEkf, replayUkf };
+// State: longitudinal speed [m/s] and residual accelerometer bias [m/s²].
+function replayFixTimeKalman(samples, { alignFixTime = true, maxDelayMs = 2000 } = {}) {
+  let nodes = [], lastFix = -Infinity, count = 0;
+  const initial = speed => ({ v: Math.max(0, speed), b: 0, p: 1, c: 0, q: 0.25 });
+  const predict = (x, a, dt) => ({
+    v: x.v + (a - x.b) * dt,
+    b: x.b,
+    p: x.p - 2 * dt * x.c + dt ** 2 * x.q + 0.6 * dt + 0.002 * dt ** 3 / 3,
+    c: x.c - dt * x.q - 0.002 * dt ** 2 / 2,
+    q: x.q + 0.002 * dt,
+  });
+  function correct(x, sample) {
+    const sigma = sample.gpsSource === "position" ? 1.5 : 0.5;
+    const s = x.p + sigma ** 2;
+    const residual = sample.gpsSpeedKmh / 3.6 - x.v;
+    if (Math.abs(residual) > 5 * Math.sqrt(s)) return null;
+    return { v: x.v + x.p / s * residual, b: x.b + x.c / s * residual,
+      p: x.p * sigma ** 2 / s, c: x.c * sigma ** 2 / s, q: Math.max(1e-9, x.q - x.c ** 2 / s) };
+  }
+  return samples.map(sample => {
+    const t = sample.t, a = sample.longG * GRAVITY;
+    const previous = nodes.at(-1);
+    if (!Number.isFinite(t) || !Number.isFinite(a) || sample.motionColumnsValid === false) {
+      nodes = [];
+      return { ...sample, replaySpeedKmh: null, fixTimeUpdates: count };
+    }
+    const dt = previous ? (t - previous.t) / 1000 : 0;
+    if (!previous || dt <= 0 || dt > 0.1) nodes = [{ t, a, x: initial((sample.appSpeedKmh || 0) / 3.6) }];
+    else nodes.push({ t, a, x: predict(previous.x, a, dt) });
+    while (nodes.length > 1 && nodes[1].t < t - maxDelayMs) nodes.shift();
+    const fix = sample.gpsTimestamp;
+    if (Number.isFinite(fix) && fix > lastFix && Number.isFinite(sample.gpsSpeedKmh)
+      && sample.gpsSpeedKmh >= 0 && sample.gpsFresh && sample.gpsAccuracyM <= 30
+      && Number.isFinite(sample.gpsAccuracyM) && t - fix >= 0 && t - fix <= maxDelayMs
+      && fix >= nodes[0].t) {
+      lastFix = fix;
+      const target = alignFixTime ? fix : t;
+      let i = nodes.length - 1;
+      while (nodes[i].t > target) i--;
+      const before = nodes[i];
+      const exact = before.t === target;
+      const accel = exact ? before.a : nodes[i + 1].a;
+      const atFix = exact ? before.x : predict(before.x, accel, (target - before.t) / 1000);
+      const revised = correct(atFix, sample);
+      if (revised) {
+        count++;
+        if (exact) before.x = revised;
+        else nodes.splice(++i, 0, { t: target, a: accel, x: revised });
+        for (let j = i + 1; j < nodes.length; j++) {
+          const prev = nodes[j - 1], next = nodes[j];
+          next.x = predict(prev.x, next.a, (next.t - prev.t) / 1000);
+        }
+      }
+    }
+    const x = nodes.at(-1).x;
+    return { ...sample, replaySpeedKmh: Math.max(0, x.v) * 3.6,
+      estimatedBiasMps2: x.b, fixTimeUpdates: count };
+  });
+}
+
+export { replayBiasEkf, replayFixTimeKalman, replayParticleFilter, replayTimestampEkf, replayUkf };

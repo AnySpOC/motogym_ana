@@ -2,12 +2,12 @@ import fs from "node:fs";
 import { pathToFileURL } from "node:url";
 
 // A reference interval gives both a best and a worst possible absolute error.
-function errorBounds(time, lo, hi) {
+export function errorBounds(time, lo, hi) {
   return [Math.max(lo - time, time - hi, 0), Math.max(Math.abs(time - lo), Math.abs(time - hi))];
 }
 
 // The absolute-error difference is piecewise linear, with bends only at the estimates.
-function pairedDifference(app, gps, lo, hi) {
+export function pairedDifference(app, gps, lo, hi) {
   const at = t => Math.abs(app - t) - Math.abs(gps - t);
   const values = [lo, hi, app, gps].filter(t => t >= lo && t <= hi).map(at);
   return [Math.min(...values), Math.max(...values)];

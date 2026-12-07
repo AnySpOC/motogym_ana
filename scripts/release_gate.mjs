@@ -48,6 +48,7 @@ const checks = [
   runCheck("unit", "tests/motion-model.test.mjs"),
   runCheck("modelSelection", "tests/model-selection.test.mjs"),
   runCheck("fieldAudit", "tests/field-audit.test.mjs"),
+  runCheck("stopRegressionScore", "tests/stop-regression-score.test.mjs"),
   runCheck("deterministicSimulation", "tests/automatic-timing.simulation.test.mjs"),
   runCheck("robustnessSimulation", "tests/automatic-timing.robustness.test.mjs"),
   runCheck("stopRobustnessSimulation", "tests/automatic-stop.robustness.test.mjs", ["--summary-only"]),
@@ -64,7 +65,7 @@ const stopSoakEvidence = fs.existsSync("docs/generated/STOP_ROBUSTNESS_SOAK_LATE
 const softwareGatePassed = checks.every((check) => check.passed);
 const report = {
   generatedAt: new Date().toISOString(),
-  appVersion: "v48",
+  appVersion: "v49",
   softwareGatePassed,
   releaseStatus: softwareGatePassed ? "FIELD_VALIDATION_REQUIRED" : "SOFTWARE_GATE_FAILED",
   checks: checks.map((check) => ({
@@ -112,9 +113,9 @@ const report = {
     reason: "Automated tests cannot reproduce iOS suspension, real GPS multipath, or mount resonance.",
     required: [
       "30 seconds stationary with zero false STARTs",
-      "one v48 field smoke run with stationary-position readiness, low-speed and STOP candidate display, rearm, persistence, and finalized post-STOP diagnostics",
+      "one v49 field smoke run with stationary-position readiness, low-speed and STOP candidate display, rearm, persistence, and finalized post-STOP diagnostics",
       "START latency within 300 ms against video or an observer reference",
-      "the exported run reports appVersion v48, schemaVersion 12, START-time GPS and timing refinement, STOP diagnostics, GPS reliability, pre-start samples, and finalized post-STOP status",
+      "the exported run reports appVersion v49, schemaVersion 12, START-time GPS and timing refinement, STOP GPS time basis, GPS reliability, pre-start samples, and finalized post-STOP status",
     ],
   },
 };
@@ -155,9 +156,9 @@ const markdown = `# リリース判定レポート
 自動試験は${softwareGatePassed ? "合格" : "不合格"}。製品リリースには次の実機確認が残る。
 
 1. 実車静止30秒で誤START 0件。
-2. v48の短い実機1走で低速前進・停止候補表示、START、STOP、再待機、保存、STOP後最終化を確認。
+2. v49の短い実機1走で低速前進・停止候補表示、START、STOP、再待機、保存、STOP後最終化を確認。
 3. 動画または観測基準に対するSTART遅延300 ms以内。
-4. 出力がappVersion v48、schemaVersion 12、START時GPSと時刻補正、STOP診断、GPS信頼度、発進前、STOP後最終化状態を含む。
+4. 出力がappVersion v49、schemaVersion 12、START時GPSと時刻補正、STOPのGPS時刻基準、GPS信頼度、発進前、STOP後最終化状態を含む。
 
 合成試験はiOSのバックグラウンド停止、実GPSマルチパス、取付部の共振を再現しないため、自動試験合格だけで製品リリース可とは判定しない。
 `;

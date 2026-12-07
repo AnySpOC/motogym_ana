@@ -1,5 +1,5 @@
 const G = 9.80665;
-const APP_VERSION = "v48";
+const APP_VERSION = "v49";
 const LOG_SCHEMA_VERSION = 12;
 const STOP_HOLD_MS = 950;
 const DB_NAME = "moto-gym-ana";
@@ -49,6 +49,9 @@ const GPS_READY_MAX_DISPLACEMENT_M = 3;
 const GPS_STRICT_STOP_HOLD_MS = 900;
 const GPS_DWELL_HOLD_MS = 2200;
 const GPS_STOP_HISTORY_MS = 3500;
+const GPS_BURST_LATEST_FIX_MAX_AGE_MS = 750;
+const GPS_BURST_QUIET_HOLD_MS = 300;
+const GPS_BURST_MAX_BACKDATE_MS = 3000;
 const GPS_STRICT_STOP_MAX_DISPLACEMENT_M = 1.5;
 const GPS_DWELL_MAX_DISPLACEMENT_M = 0.75;
 const IMU_STOP_SPEED_MS = 0.35;
@@ -266,6 +269,7 @@ const state = {
   gpsStopDwellMs: 0,
   gpsStopDisplacementM: null,
   gpsStopLatch: null,
+  gpsBurstQuietAt: null,
   gpsInnovationClipped: false,
   imuInnovationClipped: false,
   gravityErrorG: 0,
@@ -662,6 +666,7 @@ function armTimer() {
   state.gpsStopDisplacementM = null;
   state.gpsStopLatch = null;
   state.gpsFilterTimestampMs = null;
+  state.gpsBurstQuietAt = null;
   state.stopEvidenceOnsetAt = 0;
   state.stopConfirmedAt = 0;
   state.stopDecisionLatencyMs = 0;
@@ -791,6 +796,7 @@ function stopRun(reason = text.stopDetail, stoppedAt = nowMs(), eventType = "STO
       : null,
     timingAdjustmentMs: state.stopTimingAdjustmentMs,
     prediction: decision.prediction ?? null,
+    gpsStopBasis: decision.gpsStopBasis ?? null,
     brakeContextMs: state.stopBrakeContextMs,
     gpsSpeedKmh: state.stopGpsSpeedKmh,
     gpsAccuracyM: state.stopGpsAccuracyM,
@@ -890,6 +896,7 @@ function handleMotionSample(sample) {
   if (state.longG < -0.05) state.lastBrakeAt = t;
   updateVariance(cleanedLongG, cleanedLatG);
   updateStopResumeGuard(t, sampleIntervalSec, profile);
+  updateGpsBurstQuiet(t, sampleIntervalSec, profile);
   applyZeroSpeedUpdate(t);
 
   state.confidence = estimateConfidence({ ...sample, longG: calibrated.longG, latG: calibrated.latG, yawRate: calibrated.yawRate }, dt);
@@ -1265,6 +1272,16 @@ function hasBrakeAfterResume() {
   return stopResumeGuard.resumeAt === null || state.lastBrakeAt > stopResumeGuard.resumeAt;
 }
 
+function updateGpsBurstQuiet(t, intervalSec, profile) {
+  const horizontalLimit = Math.min(profile.stationaryG, 0.055);
+  const quiet = state.mode === "running" && state.measurementMode === "auto"
+    && intervalSec <= STOP_RESUME_MAX_IMU_INTERVAL_SEC
+    && Math.hypot(state.longG, state.latG) < horizontalLimit
+    && Math.abs(state.yawRate) < Math.max(8, profile.stationaryYawRate);
+  if (quiet) state.gpsBurstQuietAt ??= t;
+  else state.gpsBurstQuietAt = null;
+}
+
 function updateStopResumeGuard(t, intervalSec, profile) {
   if (state.mode !== "running" || state.measurementMode !== "auto"
     || !state.autoMeasurementEnabled || t - state.startedAt <= 1500) return;
@@ -1455,7 +1472,7 @@ function detectEvents(t, sampleIntervalSec) {
   if (nearStopped && canAutoStop) {
     if (gpsStopped) {
       const gpsEstimatedAt = gpsStop.method === "strict" ? gpsStop.onsetAt : t;
-      const imuCandidateUsable = state.imuStopCandidateAt > 0
+      const imuCandidateUsable = !gpsStop.basis && state.imuStopCandidateAt > 0
         && state.imuStopCandidateAt >= state.startedAt + 1500
         && state.imuStopCandidateAt <= t
         && state.imuStopCandidateAt <= gpsEstimatedAt
@@ -1463,9 +1480,9 @@ function detectEvents(t, sampleIntervalSec) {
       const previousEstimateAt = imuCandidateUsable
         ? Math.max(state.imuStopEstimateAt, state.startedAt + 1500, gpsEstimatedAt - IMU_STOP_MAX_BACKDATE_MS)
         : gpsEstimatedAt;
-      const prediction = brakeStopPreview.assessCorrection(
-        gpsEstimatedAt, previousEstimateAt, state.startedAt + 1500, t,
-      );
+      const prediction = gpsStop.basis
+        ? { at: null, reason: "gps-burst-selected", supportCount: 0 }
+        : brakeStopPreview.assessCorrection(gpsEstimatedAt, previousEstimateAt, state.startedAt + 1500, t);
       const predictedAt = prediction.at;
       const estimatedAt = predictedAt ?? previousEstimateAt;
       const imuMethod = predictedAt !== null ? "+imu-prediction" : imuCandidateUsable ? "+imu-brake" : "";
@@ -1474,6 +1491,7 @@ function detectEvents(t, sampleIntervalSec) {
       stopRun(text.stopHold, stoppedAt, "STOP", {
         method: `gps-${gpsStop.method}${imuMethod}`,
         evidenceOnsetAt: gpsStop.onsetAt,
+        gpsStopBasis: gpsStop.basis ?? "gps-receipt",
         imuEvidenceOnsetAt: imuMethod ? estimatedAt : null,
         timingAdjustmentMs: imuMethod ? estimatedAt - gpsEstimatedAt : 0,
         prediction: {
@@ -1884,6 +1902,7 @@ function resetLiveSensorValues(preserveMotionFilter = false) {
   state.gpsStopDwellMs = 0;
   state.gpsStopDisplacementM = null;
   state.gpsStopLatch = null;
+  state.gpsBurstQuietAt = null;
   state.lastSensorGapSec = 0;
   state.zeroSpeedCandidateAt = 0;
   state.timingLongG = null;
@@ -2027,6 +2046,39 @@ function hasStopFixAfterResume() {
     && stopResumeGuard.allowsFix(latest.measuredAt);
 }
 
+function gpsBurstStopEvidence(t, recent) {
+  const latest = recent.at(-1);
+  const quietAt = state.gpsBurstQuietAt;
+  if (!latest || latest.timestamp !== state.gpsTimestampMs || latest.receivedAt !== state.gpsReceivedAt
+    || quietAt === null || t - quietAt < GPS_BURST_QUIET_HOLD_MS
+    || state.lastBrakeAt <= state.startedAt || t - state.lastBrakeAt > BRAKE_STOP_CONTEXT_MS
+    || !hasBrakeAfterResume() || !Number.isFinite(latest.measuredAt)
+    || latest.measuredAt - quietAt < GPS_BURST_QUIET_HOLD_MS
+    || t - latest.measuredAt > GPS_BURST_LATEST_FIX_MAX_AGE_MS) return null;
+
+  const fixes = [];
+  for (let i = recent.length - 1; i >= 0; i--) {
+    const fix = recent[i];
+    const next = fixes[0];
+    if (fix.source !== "sensor" || fix.accuracy > 15 || fix.speedMs >= GPS_STRICT_STOP_SPEED_MS
+      || !Number.isFinite(fix.measuredAt) || fix.measuredAt < state.startedAt || t - fix.measuredAt > GPS_STOP_HISTORY_MS
+      || (next && (next.measuredAt <= fix.measuredAt
+        || next.measuredAt - fix.measuredAt > GPS_STOP_MAX_OBSERVATION_GAP_MS))
+      || haversineMeters(fix.latitude, fix.longitude, latest.latitude, latest.longitude)
+        > GPS_STRICT_STOP_MAX_DISPLACEMENT_M) break;
+    fixes.unshift(fix);
+  }
+  if (fixes.length < 3) return null;
+  const first = fixes[0];
+  const dwellMs = latest.measuredAt - first.measuredAt;
+  if (dwellMs < GPS_STRICT_STOP_HOLD_MS || latest.receivedAt - first.receivedAt >= GPS_STRICT_STOP_HOLD_MS) return null;
+  return {
+    confirmed: true, method: "strict", basis: "gps-measurement-burst",
+    onsetAt: Math.max(first.measuredAt, quietAt, t - GPS_BURST_MAX_BACKDATE_MS), count: fixes.length,
+    dwellMs, displacementM: haversineMeters(first.latitude, first.longitude, latest.latitude, latest.longitude),
+  };
+}
+
 function gpsStopEvidence(t = nowMs()) {
   const empty = { confirmed: false, method: "", onsetAt: 0, count: 0, dwellMs: 0, displacementM: null };
   if (!hasFreshGps() || state.gpsSpeedMs >= GPS_STOP_SPEED_MS
@@ -2080,6 +2132,10 @@ function gpsStopEvidence(t = nowMs()) {
     && continuousObservations
     && meanSpeedMs <= GPS_DWELL_MEAN_SPEED_MS
     && displacementM <= GPS_DWELL_MAX_DISPLACEMENT_M;
+  if (!strictStop && !positionDwell) {
+    const burst = gpsBurstStopEvidence(t, recent);
+    if (burst) return burst;
+  }
   if (strictStop || positionDwell) {
     state.gpsStopLatch = {
       onsetAt: first.receivedAt,
@@ -3202,6 +3258,7 @@ function runToCsv(run, includeRunMetadata = false) {
     "",
     "",
     event.type === "START" ? fixed(event.timingAdvanceMs, 0) : "",
+    event.type === "STOP" ? event.gpsStopBasis ?? "" : "",
   ].map(csvCell).join(","));
   const sampleRows = run.samples.map((sample) => [
     ...metadata,
@@ -3267,8 +3324,9 @@ function runToCsv(run, includeRunMetadata = false) {
     fixed(sample.timingLatG, 4),
     fixed(sample.timingNoiseP95G, 4),
     "",
+    "",
   ].map(csvCell).join(","));
-  const header = eventHeader.trimEnd() + ",timing_long_g,timing_lat_g,timing_noise_p95_g,start_timing_advance_ms\n";
+  const header = eventHeader.trimEnd() + ",timing_long_g,timing_lat_g,timing_noise_p95_g,start_timing_advance_ms,stop_gps_time_basis\n";
   return header + eventRows.concat(sampleRows).join("\n");
 }
 

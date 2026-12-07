@@ -312,6 +312,42 @@ for (const scenario of ["continuous-launch", "missing-linear-signal", "already-m
   record("stop-stationary-shake-keeps-gps-evidence");
 }
 
+for (const scenario of ["batch", "parked-wobble", "stale", "measurement-gap", "movement"]) {
+  const harness = createSimulationHarness();
+  calibrateStationary(harness);
+  armAtStandstill(harness);
+  launch(harness);
+  harness.runFor(1600, () => ({}), { gpsEveryMs: 400, gpsSpeed: 3 });
+  harness.runFor(500, () => ({ rawY: -0.18 }));
+  harness.gps(1.3);
+  harness.runFor(2200, elapsed => ({
+    yawRate: scenario === "parked-wobble" && elapsed > 1200 && elapsed < 1450 ? 6 : 0,
+  }));
+  assert.equal(harness.api.state.mode, "running");
+  const arrivedAt = harness.clock;
+  const startedAt = harness.api.state.startedAt;
+  const offsets = scenario === "stale" ? [-2100, -1500, -900]
+    : scenario === "measurement-gap" ? [-2150, -450, -100] : [-2100, -1150, -150];
+  for (let i = 0; i < offsets.length; i++) {
+    harness.gps(0.07, { timestampOffsetMs: offsets[i], ...(scenario === "movement" && i === 1 ? { latitude: 35.00005 } : {}) });
+  }
+  harness.step();
+  if (scenario === "batch" || scenario === "parked-wobble") {
+    assert.equal(harness.api.state.mode, "armed", "valid measurement dwell does not need another callback");
+    await harness.flushStorage();
+    const run = harness.savedRuns()[0];
+    const stop = run.events.find(event => event.type === "STOP");
+    assert.equal(stop.gpsStopBasis, "gps-measurement-burst");
+    assert.ok(startedAt + stop.estimatedTimeMs < arrivedAt - 500);
+    assert.ok(startedAt + stop.confirmedTimeMs >= arrivedAt);
+    assert.ok(stop.confirmedTimeMs - stop.estimatedTimeMs <= 3000);
+    record(`stop-confirms-on-gps-${scenario}`, { priorEvidenceMs: Math.round(stop.confirmedTimeMs - stop.estimatedTimeMs) });
+  } else {
+    assert.equal(harness.api.state.mode, "running", `invalid burst: ${scenario}`);
+    record(`stop-gps-batch-rejects-${scenario}`);
+  }
+}
+
 for (const scenario of ["backdate", "cancel", "crawl"]) {
   const residualSpeed = scenario === "crawl" ? 0.6 : 0;
   const harness = createSimulationHarness();
@@ -582,7 +618,7 @@ for (const gpsDeliveryMs of [0, 150, 350]) {
   assert.ok(preStartSamples.length >= 250, "the saved run must include about five seconds before START");
   assert.ok(Math.min(...preStartSamples.map((sample) => sample.timeMs)) <= -4900);
   assert.ok(Math.min(...preStartSamples.map((sample) => sample.timeMs)) >= -5050);
-  assert.equal(firstRun.appVersion, "v48");
+  assert.equal(firstRun.appVersion, "v49");
   assert.equal(firstRun.schemaVersion, 12);
   assert.ok(firstRun.quality.metrics.startDecisionLatencyMs > 0);
   assert.ok(["good", "review"].includes(firstRun.quality.status));

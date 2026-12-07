@@ -97,7 +97,13 @@ function loadCsv(file, suppliedLines = null) {
     if (cells[index.section] === "event") {
       if (["START", "STOP", "INTERRUPT"].includes(cells[index.type])) {
         events.push({ type: cells[index.type], detail: cells[index.detail] || "", t,
-          confirmedTimeMs: number(cells, index, "stop_confirmed_time_ms") });
+          startTimingAdvanceMs: number(cells, index, "start_timing_advance_ms"),
+          confirmedTimeMs: number(cells, index, "stop_confirmed_time_ms"),
+          stopDetectionMethod: cells[index.stop_detection_method] || "",
+          stopTimingAdjustmentMs: number(cells, index, "stop_timing_adjustment_ms"),
+          predictionReason: cells[index.stop_prediction_reason] || null,
+          predictionSupportCount: number(cells, index, "stop_prediction_gps_support_count"),
+          gpsEstimateMs: number(cells, index, "stop_gps_estimate_time_ms") });
       }
       continue;
     }
@@ -114,16 +120,21 @@ function loadCsv(file, suppliedLines = null) {
       timeMs,
       phase: cells[index.phase] || "running",
       autoStartReady: cells[index.auto_start_ready] === "1",
+      forwardAxisLocked: cells[index.forward_axis_locked] === "1",
       motionColumnsValid: ["long_g", "lat_g", "yaw_rate"].every(key => number(cells, index, key) !== null),
       longG: number(cells, index, "long_g") || 0,
       latG: number(cells, index, "lat_g") || 0,
+      timingLongG: number(cells, index, "timing_long_g"),
+      timingLatG: number(cells, index, "timing_lat_g"),
+      timingNoiseP95G: number(cells, index, "timing_noise_p95_g"),
       vibrationG: number(cells, index, "vibration_g") || 0,
       yawRateDps: number(cells, index, "yaw_rate"),
       rollRateDps: number(cells, index, "roll_rate_dps"),
       bankDeg: number(cells, index, "bank_deg"),
       gravityBankDeg: number(cells, index, "gravity_bank_deg"),
       stationaryThresholdG: number(cells, index, "stationary_threshold_g"),
-      stationaryYawRateDps: 12,
+      stationaryYawThresholdDps: number(cells, index, "stationary_yaw_threshold_dps"),
+      stationaryYawRateDps: number(cells, index, "stationary_yaw_threshold_dps") ?? 12,
       gpsFresh: cells[index.gps_fresh] === "1",
       autoStopCandidate: cells[index.auto_stop_candidate] === "1",
       appSpeedKmh: number(cells, index, "speed_kmh"),
@@ -251,7 +262,7 @@ function continuousSegments(run, maximumGapSec = 2, minimumDurationSec = 10) {
     });
 }
 
-function interpolate(points, targetMs) {
+function interpolate(points, targetMs, maxSpanMs = Infinity) {
   let low = 0;
   let high = points.length - 1;
   while (low <= high) {
@@ -262,7 +273,8 @@ function interpolate(points, targetMs) {
   if (low <= 0 || low >= points.length) return null;
   const left = points[low - 1];
   const right = points[low];
-  if (!Number.isFinite(left.speedKmh) || !Number.isFinite(right.speedKmh) || right.t <= left.t) return null;
+  if (!Number.isFinite(left.speedKmh) || !Number.isFinite(right.speedKmh)
+    || right.t <= left.t || right.t - left.t > maxSpanMs) return null;
   const weight = (targetMs - left.t) / (right.t - left.t);
   return left.speedKmh + (right.speedKmh - left.speedKmh) * weight;
 }
@@ -763,6 +775,7 @@ export {
   compare,
   interpolate,
   loadCsvCollection,
+  loadGpx,
   replaySpeed,
   round,
 };

@@ -32,7 +32,7 @@ function parseArgs(argv) {
   const options = {
     csv: "",
     json: "",
-    expectedVersion: "v47",
+    expectedVersion: "v48",
     expectedSchema: 12,
     minimumRuns: 3,
     minimumGentleRuns: 1,
@@ -54,7 +54,7 @@ function parseArgs(argv) {
 }
 
 export function auditCsvText(text, options = {}) {
-  const expectedVersion = options.expectedVersion || "v47";
+  const expectedVersion = options.expectedVersion || "v48";
   const expectedSchema = options.expectedSchema || 12;
   const minimumRuns = options.minimumRuns || 3;
   const minimumGentleRuns = options.minimumGentleRuns ?? 1;
@@ -147,11 +147,10 @@ export function auditCsvText(text, options = {}) {
     else if (run.startDecisionLatencyMs > latencyLimitMs) reasons.push("START_DECISION_SLOW");
     if (!Number.isFinite(run.stopDecisionLatencyMs)) reasons.push("STOP_LATENCY_MISSING");
     else if (run.stopDecisionLatencyMs > 3500) reasons.push("STOP_DECISION_SLOW");
-    if (!['gps-strict', 'gps-dwell', 'gps-strict+imu-brake', 'gps-dwell+imu-brake', 'imu-fallback']
-      .includes(run.stopDetectionMethod)) {
+    if (!/^(?:gps-(?:strict|dwell)(?:\+imu-(?:brake|prediction))?|imu-fallback)$/.test(run.stopDetectionMethod)) {
       reasons.push("STOP_METHOD_MISSING");
     }
-    if (run.stopDetectionMethod.includes("+imu-brake")) {
+    if (/\+imu-(?:brake|prediction)$/.test(run.stopDetectionMethod)) {
       if (!Number.isFinite(run.stopImuEvidenceOnsetTimeMs)) reasons.push("STOP_IMU_TIME_MISSING");
       if (!Number.isFinite(run.stopTimingAdjustmentMs)
         || run.stopTimingAdjustmentMs > 0

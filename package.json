@@ -5,7 +5,7 @@
   "scripts": {
     "docs:serve": "node server.mjs",
     "test": "npm run test:unit && npm run test:simulation && npm run test:recorded",
-    "test:unit": "node tests/motion-model.test.mjs && node tests/speed-filters.test.mjs && node tests/model-selection.test.mjs && node tests/field-audit.test.mjs && node tests/visual-stop-score.test.mjs && node tests/imu-stop-replay.test.mjs && node tests/brake-observations.test.mjs && node tests/visual-timing-audit.test.mjs && node tests/creep-start-replay.test.mjs && node tests/paired-timing-replay.test.mjs && node tests/ekf-timing-replay.test.mjs && node tests/wls-stop-replay.test.mjs",
+    "test:unit": "node tests/motion-model.test.mjs && node tests/speed-filters.test.mjs && node tests/model-selection.test.mjs && node tests/field-audit.test.mjs && node tests/visual-stop-score.test.mjs && node tests/imu-stop-replay.test.mjs && node tests/brake-observations.test.mjs && node tests/visual-timing-audit.test.mjs && node tests/creep-start-replay.test.mjs && node tests/paired-timing-replay.test.mjs && node tests/ekf-timing-replay.test.mjs && node tests/wls-stop-replay.test.mjs && node tests/brake-stop-prediction.test.mjs && node tests/cumulative-brake-preview.test.mjs && node tests/stop-speed-components.test.mjs && node tests/multi-gps-brake-preview.test.mjs && node tests/gps-speed-lag.test.mjs && node tests/delayed-gps-brake-preview.test.mjs",
     "test:simulation": "node tests/automatic-timing.simulation.test.mjs",
     "test:robustness": "node tests/automatic-timing.robustness.test.mjs",
     "test:stop-robustness": "node tests/automatic-stop.robustness.test.mjs",

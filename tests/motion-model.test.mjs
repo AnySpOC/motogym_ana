@@ -622,7 +622,7 @@ assert.match(api.runToCsv(goodRun).split("\n")[0],
 
 const backup = api.backupDocument([goodRun, goodRun]);
 assert.equal(backup.backupVersion, 1);
-assert.equal(backup.appVersion, "v47");
+assert.equal(backup.appVersion, "v48");
 assert.equal(backup.schemaVersion, 12);
 const parsedBackup = api.parseRunBackup(JSON.stringify(backup));
 assert.equal(parsedBackup.runs.length, 1, "duplicate IDs inside one backup must not overwrite twice");

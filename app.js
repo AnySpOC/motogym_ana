@@ -1,5 +1,5 @@
 const G = 9.80665;
-const APP_VERSION = "v47";
+const APP_VERSION = "v48";
 const LOG_SCHEMA_VERSION = 12;
 const STOP_HOLD_MS = 950;
 const DB_NAME = "moto-gym-ana";
@@ -20,6 +20,7 @@ const AXIS_LOCK_HOLD_MS = 100;
 const AXIS_LOCK_MAX_GAP_MS = 80;
 const AXIS_LOCK_MIN_DIRECTION_DOT = 0.8;
 const MOTION_LOW_PASS_TAU_SEC = 0.08;
+const TIMING_LOW_PASS_TAU_SEC = 0.045;
 const VIBRATION_LEVEL_TAU_SEC = 0.35;
 const BANK_OBSERVATION_VARIANCE = 30;
 const BANK_DYNAMICS_SCALE = 2;
@@ -27,6 +28,8 @@ const START_CONFIRM_MS = 100;
 const GENTLE_START_CONFIRM_MS = 350;
 const GENTLE_START_RATIO = 0.72;
 const GENTLE_START_MIN_G = 0.12;
+const START_TIMING_MAX_ADVANCE_MS = 150;
+const START_TIMING_MIN_LEAD_MS = 50;
 const PRESTART_RETENTION_MS = PRESTART_BUFFER_MS + AXIS_LOCK_HOLD_MS + START_CONFIRM_MS + 250;
 const AUTO_READY_HOLD_MS = 150;
 const CHECKPOINT_INTERVAL_MS = 15000;
@@ -40,6 +43,7 @@ const GPS_STRICT_STOP_SPEED_MS = 0.15;
 const GPS_DWELL_MEAN_SPEED_MS = 0.4;
 const GPS_STOP_MAX_OBSERVATION_GAP_MS = 1600;
 const GPS_READY_EVIDENCE_MS = 500;
+const GPS_READY_MAX_SPEED_MS = 0.35;
 const GPS_READY_MAX_OBSERVATION_GAP_MS = 2000;
 const GPS_READY_MAX_DISPLACEMENT_M = 3;
 const GPS_STRICT_STOP_HOLD_MS = 900;
@@ -54,6 +58,8 @@ const IMU_STOP_CANDIDATE_GPS_SPEED_MS = 0.35;
 const IMU_STOP_MAX_BACKDATE_MS = 3000;
 const IMU_STOP_MAX_GPS_DELIVERY_MS = 300;
 const STOP_PREVIEW_HOLD_MS = 200;
+const STOP_RESUME_HOLD_MS = 180;
+const STOP_RESUME_MAX_IMU_INTERVAL_SEC = 0.1;
 const SENSOR_GAP_SEC = 0.5;
 const GPS_MAX_ACCURACY_M = 50;
 const GPS_MAX_SPEED_MS = 90;
@@ -212,6 +218,9 @@ const state = {
   calibrationSamples: [],
   bikeProfile: null,
   filteredAcceleration: [0, 0, 0],
+  timingAcceleration: [0, 0, 0],
+  timingLongG: null,
+  timingLatG: null,
   vibrationEnergy: 0,
   vibrationG: 0,
   startCandidateAt: 0,
@@ -302,6 +311,149 @@ function josephScalarCovariance(covariance, gains, stateIndex, measurementVarian
       - covariance[rowIndex][stateIndex] * gains[colIndex]
       + gains[rowIndex] * innovationVariance * gains[colIndex]));
 }
+
+class BrakeStopPreview {
+  reset() {
+    this.history = [];
+    this.lastFixAt = -Infinity;
+    this.anchor = null;
+    this.brakeAt = null;
+    this.lastBrakeAt = -Infinity;
+    this.onsetAt = null;
+    this.candidateLoss = null;
+    this.supportCount = 0;
+    this.nearZeroFix = false;
+    this.movingFix = false;
+  }
+
+  constructor() {
+    this.reset();
+  }
+
+  hasRecentBraking(t) {
+    return this.brakeAt !== null && this.lastBrakeAt - this.brakeAt >= 150 && t - this.lastBrakeAt <= 900;
+  }
+
+  recordSpeedAnchor(anchor) {
+    this.anchor = anchor;
+  }
+
+  predictSpeed(t, dv) {
+    return this.anchor.speed + dv - this.anchor.dv;
+  }
+
+  update(t, longG, latG, yaw, profile, fix) {
+    const last = this.history.at(-1);
+    if (last && (t <= last.t || t - last.t > 100)) {
+      const loss = this.onsetAt === null ? this.candidateLoss : "candidate-lost-imu-gap";
+      this.reset();
+      this.candidateLoss = loss;
+    }
+    if (![longG, latG, yaw].every(Number.isFinite)) {
+      const loss = this.onsetAt === null ? this.candidateLoss : "candidate-lost-imu-gap";
+      this.reset();
+      this.candidateLoss = loss;
+      return false;
+    }
+    const previous = this.history.at(-1);
+    const dv = previous ? previous.dv + (longG + previous.longG) * 0.5 * 9.80665 * (t - previous.t) / 1000 : 0;
+    this.history.push({ t, dv, longG });
+    while (this.history.length > 1 && t - this.history[1].t > 3000) this.history.shift();
+    if (fix && fix.at > this.lastFixAt && fix.at <= t && t - fix.at <= 450) {
+      this.lastFixAt = fix.at;
+      if (this.onsetAt !== null && fix.at >= this.onsetAt) {
+        if (fix.speed <= IMU_STOP_CANDIDATE_GPS_SPEED_MS) {
+          this.supportCount += 1;
+          this.nearZeroFix ||= fix.speed <= GPS_STRICT_STOP_SPEED_MS;
+        } else {
+          this.movingFix = true;
+        }
+      }
+      if (fix.speed >= 0.65) {
+        const right = this.history.findIndex(sample => sample.t >= fix.at);
+        if (right > 0 || (right === 0 && this.history[0].t === fix.at)) {
+          const b = this.history[right];
+          const a = this.history[right - 1] ?? b;
+          const fraction = b.t === a.t ? 0 : (fix.at - a.t) / (b.t - a.t);
+          this.recordSpeedAnchor({ ...fix, dv: a.dv + fraction * (b.dv - a.dv) });
+        }
+        if (this.onsetAt !== null && fix.at >= this.onsetAt) {
+          this.onsetAt = this.brakeAt = null;
+          this.candidateLoss = "candidate-lost-gps-motion";
+        }
+      }
+    }
+    const quiet = Math.hypot(longG, latG) <= profile.stationaryG && Math.abs(yaw) <= profile.stationaryYawRate;
+    if (longG <= -Math.max(0.07, profile.stationaryG)) {
+      if (t - this.lastBrakeAt > 160) this.brakeAt = t;
+      this.lastBrakeAt = t;
+    }
+    if (!quiet && this.onsetAt !== null) {
+      this.onsetAt = null;
+      this.candidateLoss = "candidate-lost-imu-motion";
+    }
+    if (longG > profile.stationaryG) this.brakeAt = null;
+    if (quiet && this.onsetAt === null && this.hasRecentBraking(t)
+      && this.anchor && t - this.anchor.at <= 3000) {
+      const predicted = this.predictSpeed(t, dv);
+      // Too much predicted undershoot is also unreliable; do not clamp it to zero.
+      if (predicted >= -0.55 && predicted <= 0.30) {
+        this.onsetAt = t;
+        this.supportCount = 0;
+        this.nearZeroFix = false;
+        this.movingFix = false;
+      }
+    }
+    return this.onsetAt !== null && t - this.onsetAt >= 300 && t - this.onsetAt <= 3500;
+  }
+
+  assessCorrection(gpsEstimatedAt, previousEstimateAt, minAt, confirmedAt) {
+    let reason = "applied";
+    if (this.onsetAt === null) reason = this.candidateLoss ?? "no-active-candidate";
+    else if (this.onsetAt < minAt || confirmedAt - this.onsetAt < 300) reason = "candidate-not-ready";
+    else if (this.onsetAt >= previousEstimateAt) reason = "not-earlier";
+    else if (gpsEstimatedAt - this.onsetAt > IMU_STOP_MAX_BACKDATE_MS
+      || confirmedAt - this.onsetAt > 3500) reason = "outside-window";
+    else if (this.movingFix) reason = "gps-motion";
+    else if (this.supportCount < 2 || !this.nearZeroFix) reason = "gps-support-insufficient";
+    return { at: reason === "applied" ? this.onsetAt : null, reason,
+      supportCount: this.onsetAt === null ? 0 : this.supportCount };
+  }
+}
+
+const brakeStopPreview = new BrakeStopPreview();
+
+class StopResumeGuard {
+  constructor() {
+    this.reset();
+  }
+
+  reset() {
+    this.forwardSince = null;
+    this.resumeAt = null;
+  }
+
+  update(t, intervalSec, profile, { longG, latG, yawRate, forwardLocked, lowGps }) {
+    if (!forwardLocked || !lowGps || ![t, intervalSec, longG, latG, yawRate].every(Number.isFinite)
+      || intervalSec < 0 || intervalSec > STOP_RESUME_MAX_IMU_INTERVAL_SEC
+      || longG < Math.max(0.075, profile.stationaryG + 0.02, 3 * (profile.timingNoiseP95G ?? 0))
+      || Math.abs(latG) > Math.max(0.10, profile.stationaryG)
+      || Math.abs(yawRate) > Math.max(10, profile.stationaryYawRate * 2)) {
+      this.forwardSince = null;
+      return false;
+    }
+    this.forwardSince ??= t;
+    if (t - this.forwardSince < STOP_RESUME_HOLD_MS) return false;
+    this.resumeAt = t;
+    return true;
+  }
+
+  allowsFix(measuredAt) {
+    return this.resumeAt === null || (Number.isFinite(measuredAt) && measuredAt > this.resumeAt);
+  }
+}
+
+const stopResumeGuard = new StopResumeGuard();
 
 class MotionEkf {
   constructor() {
@@ -524,7 +676,7 @@ function armTimer() {
   addEvent("ARM", text.armDetail);
 }
 
-function startRun(mode = "auto", detail = text.startDetail, onsetAt = nowMs(), initialSpeedMs = 0) {
+function startRun(mode = "auto", detail = text.startDetail, onsetAt = nowMs(), initialSpeedMs = 0, timingAdvanceMs = 0) {
   const detectedAt = nowMs();
   const creepLeadMs = mode === "auto" && state.autoCreepCandidateAt
     ? Math.max(0, Math.round(detectedAt - state.autoCreepCandidateAt)) : null;
@@ -550,6 +702,8 @@ function startRun(mode = "auto", detail = text.startDetail, onsetAt = nowMs(), i
   state.imuStopCandidateAt = 0;
   state.imuStopEstimateAt = 0;
   state.brakeLowDynamicsAt = 0;
+  brakeStopPreview.reset();
+  stopResumeGuard.reset();
   state.autoStopCandidate = false;
   state.gpsObservations = [];
   state.gpsStopEvidence = false;
@@ -580,6 +734,7 @@ function startRun(mode = "auto", detail = text.startDetail, onsetAt = nowMs(), i
     confirmedTimeMs: Math.round(detectedAt - onsetAt),
     decisionLatencyMs: state.startDecisionLatencyMs,
     creepObservedBeforeConfirmationMs: creepLeadMs,
+    timingAdvanceMs: mode === "auto" ? Math.round(timingAdvanceMs) : null,
     detectionMethod: mode === "auto"
       ? (detail.includes("緩発進") ? "gentle" : "strong")
       : "manual",
@@ -635,6 +790,7 @@ function stopRun(reason = text.stopDetail, stoppedAt = nowMs(), eventType = "STO
       ? Math.round(state.stopImuEvidenceOnsetAt - state.startedAt)
       : null,
     timingAdjustmentMs: state.stopTimingAdjustmentMs,
+    prediction: decision.prediction ?? null,
     brakeContextMs: state.stopBrakeContextMs,
     gpsSpeedKmh: state.stopGpsSpeedKmh,
     gpsAccuracyM: state.stopGpsAccuracyM,
@@ -682,7 +838,10 @@ function handleMotionSample(sample) {
   }
 
   const profile = currentProfile();
+  if (sampleIntervalSec > STOP_RESUME_MAX_IMU_INTERVAL_SEC) state.timingAcceleration = [0, 0, 0];
   const calibrated = calibrateAndProjectSample(sample, t, dt);
+  state.timingLongG = calibrated.timingLongG ?? null;
+  state.timingLatG = calibrated.timingLatG ?? null;
   const cleanedLongG = applyDeadband(calibrated.longG, profile.deadbandG);
   const cleanedLatG = applyDeadband(calibrated.latG, profile.deadbandG);
   const vibrationVarianceScale = 1 + Math.min(2, (state.vibrationG / 0.25) ** 2);
@@ -730,11 +889,14 @@ function handleMotionSample(sample) {
   }
   if (state.longG < -0.05) state.lastBrakeAt = t;
   updateVariance(cleanedLongG, cleanedLatG);
+  updateStopResumeGuard(t, sampleIntervalSec, profile);
   applyZeroSpeedUpdate(t);
 
   state.confidence = estimateConfidence({ ...sample, longG: calibrated.longG, latG: calibrated.latG, yawRate: calibrated.yawRate }, dt);
 
-  if (state.mode === "armed" && state.autoMeasurementEnabled) storePreStartSample(t, sampleIntervalSec);
+  if (state.mode === "armed" && state.autoMeasurementEnabled) {
+    storePreStartSample(t, sampleIntervalSec, sample.linearAvailable !== false);
+  }
   detectEvents(t, sampleIntervalSec);
   capturePostStopSamples(t, sampleIntervalSec);
   if (state.mode === "running") {
@@ -797,6 +959,10 @@ function calibrateAndProjectSample(sample, t, dt) {
   state.rollRate = rollRate;
   const rawAcceleration = [x, y, z];
   const acceleration = filterEngineVibration(rawAcceleration, dt);
+  const timingAvailable = sample.linearAvailable !== false;
+  state.timingAcceleration = timingAvailable
+    ? lowPassVector(state.timingAcceleration, rawAcceleration, dt, TIMING_LOW_PASS_TAU_SEC)
+    : [0, 0, 0];
 
   const verticalPart = dotVector(acceleration, state.gravityVector);
   const horizontalAcceleration = acceleration.map((value, index) => value - verticalPart * state.gravityVector[index]);
@@ -810,6 +976,8 @@ function calibrateAndProjectSample(sample, t, dt) {
     return {
       longG: dotVector(acceleration, state.forwardVector),
       latG: dotVector(acceleration, state.lateralVector),
+      timingLongG: timingAvailable ? dotVector(state.timingAcceleration, state.forwardVector) : null,
+      timingLatG: timingAvailable ? dotVector(state.timingAcceleration, state.lateralVector) : null,
       yawRate,
       bankDeg: Number.isFinite(bankDeg) ? bankDeg : sample.bankDeg,
       gravityErrorG,
@@ -1020,24 +1188,26 @@ function evaluateCalibration(samples, durationMs) {
   const gravityDriftDeg = Math.acos(gravityDot) * RAD_TO_DEG;
   const gravityUnit = normalizeVector(gravity, [0, 0, 1]);
   const sampleDt = 1 / Math.max(CALIBRATION_MIN_HZ, sampleRateHz);
-  const filterAlpha = 1 - Math.exp(-sampleDt / MOTION_LOW_PASS_TAU_SEC);
-  let filtered = [0, 0, 0];
-  const filteredHorizontalG = linearSamples.map((sample) => {
-    const centered = [sample.x - linearMean[0], sample.y - linearMean[1], sample.z - linearMean[2]];
-    filtered = filtered.map((value, index) => value + filterAlpha * (centered[index] - value));
-    const vertical = dotVector(filtered, gravityUnit);
-    return vectorLength(filtered.map((value, index) => value - vertical * gravityUnit[index]));
-  });
+  const horizontalNoiseP95 = tau => {
+    let filtered = [0, 0, 0];
+    return percentile(linearSamples.map(sample => {
+      const centered = [sample.x - linearMean[0], sample.y - linearMean[1], sample.z - linearMean[2]];
+      filtered = lowPassVector(filtered, centered, sampleDt, tau);
+      const vertical = dotVector(filtered, gravityUnit);
+      return vectorLength(filtered.map((value, index) => value - vertical * gravityUnit[index]));
+    }), 0.95);
+  };
   const gyroMean = ["gyroX", "gyroY", "gyroZ"].map((key) => mean(samples, key));
   const yawNoise = samples.map((sample) => Math.abs(dotVector([
     sample.gyroX - gyroMean[0],
     sample.gyroY - gyroMean[1],
     sample.gyroZ - gyroMean[2],
   ], gravityUnit)));
-  const filteredNoiseP95G = percentile(filteredHorizontalG, 0.95);
+  const filteredNoiseP95G = horizontalNoiseP95(MOTION_LOW_PASS_TAU_SEC);
   const yawNoiseP95Dps = percentile(yawNoise, 0.95);
   const bikeProfile = {
     filteredNoiseP95G,
+    timingNoiseP95G: horizontalNoiseP95(TIMING_LOW_PASS_TAU_SEC),
     yawNoiseP95Dps,
     startGNormal: clamp(Math.max(LEARNED_START_G_MIN, filteredNoiseP95G * 4), LEARNED_START_G_MIN, LEARNED_START_G_MAX),
     stationaryG: clamp(0.04 + filteredNoiseP95G * 1.5, 0.04, 0.09),
@@ -1071,7 +1241,7 @@ function applyZeroSpeedUpdate(t) {
   const gpsFresh = hasFreshGps();
   const gpsStopped = gpsFresh && gpsStopEvidence(t).confirmed;
   const recentlyBraked = state.lastBrakeAt > 0 && t - state.lastBrakeAt < RECENT_BRAKE_MS;
-  const imuStopped = !gpsFresh && state.speedMs < IMU_STOP_SPEED_MS && recentlyBraked;
+  const imuStopped = !gpsFresh && state.speedMs < IMU_STOP_SPEED_MS && recentlyBraked && hasBrakeAfterResume();
   const stationary = lowDynamics && (state.mode !== "running" || gpsStopped || imuStopped);
   if (stationary) {
     state.zeroSpeedCandidateAt ||= t;
@@ -1089,6 +1259,50 @@ function estimateConfidence(sample, dt) {
   const cadence = dt > 0.006 && dt < 0.08;
   const attitude = Number.isFinite(sample.bankDeg);
   return Math.round(((hasMotion ? 0.45 : 0) + (cadence ? 0.3 : 0) + (attitude ? 0.25 : 0)) * 100);
+}
+
+function hasBrakeAfterResume() {
+  return stopResumeGuard.resumeAt === null || state.lastBrakeAt > stopResumeGuard.resumeAt;
+}
+
+function updateStopResumeGuard(t, intervalSec, profile) {
+  if (state.mode !== "running" || state.measurementMode !== "auto"
+    || !state.autoMeasurementEnabled || t - state.startedAt <= 1500) return;
+  const timingAvailable = Number.isFinite(state.timingLongG) && Number.isFinite(state.timingLatG);
+  const resumed = stopResumeGuard.update(t, intervalSec,
+    timingAvailable ? profile : { ...profile, timingNoiseP95G: 0 }, {
+      longG: timingAvailable ? state.timingLongG : state.longG,
+      latG: timingAvailable ? state.timingLatG : state.latG,
+      yawRate: state.yawRate, forwardLocked: Boolean(state.forwardAxis),
+      lowGps: hasFreshGps() && state.gpsSpeedMs < GPS_STOP_SPEED_MS,
+    });
+  if (!resumed) return;
+  state.gpsStopLatch = null;
+  state.zeroSpeedCandidateAt = 0;
+  state.brakeLowDynamicsAt = 0;
+  state.imuStopCandidateAt = 0;
+  state.imuStopEstimateAt = 0;
+  brakeStopPreview.reset();
+}
+
+function refineStartOnset(onsetAt, profile, gentleStartG) {
+  if (!state.forwardVector || !state.lateralVector) return onsetAt;
+  const forwardThreshold = Math.max(0.075, gentleStartG * 0.7, 3 * (profile.timingNoiseP95G ?? 0));
+  let refinedAt = onsetAt;
+  for (let i = state.preStartSamples.length - 1; i >= 0; i -= 1) {
+    const { t, sample, timingVector } = state.preStartSamples[i];
+    if (t > onsetAt) continue;
+    if (onsetAt - t > START_TIMING_MAX_ADVANCE_MS) break;
+    if (!timingVector || refinedAt - t > AXIS_LOCK_MAX_GAP_MS || sample.sensorIntervalMs > AXIS_LOCK_MAX_GAP_MS
+      || !sample.autoStartReady || !sample.gpsFresh || !Number.isFinite(sample.gpsSpeedKmh)
+      || sample.gpsSpeedKmh > GPS_READY_MAX_SPEED_MS * 3.6) break;
+    const forward = dotVector(timingVector, state.forwardVector);
+    const lateral = dotVector(timingVector, state.lateralVector);
+    if (forward < forwardThreshold || Math.abs(lateral) > 0.6 * forward
+      || Math.abs(sample.yawRate) > Math.max(10, profile.stationaryYawRate * 2)) break;
+    refinedAt = t;
+  }
+  return onsetAt - refinedAt >= START_TIMING_MIN_LEAD_MS ? refinedAt : onsetAt;
 }
 
 function detectEvents(t, sampleIntervalSec) {
@@ -1156,7 +1370,9 @@ function detectEvents(t, sampleIntervalSec) {
         const detail = gentleConfirmed && !strongConfirmed
           ? `${text.startDetail}（緩発進）`
           : text.startDetail;
-        startRun("auto", detail, state.startCandidateAt, state.startCandidateVelocityMs);
+        const previousOnsetAt = state.startCandidateAt;
+        const onsetAt = refineStartOnset(previousOnsetAt, profile, gentleStartG);
+        startRun("auto", detail, onsetAt, state.startCandidateVelocityMs, previousOnsetAt - onsetAt);
       }
     } else {
       state.startCandidateAt = 0;
@@ -1185,7 +1401,8 @@ function detectEvents(t, sampleIntervalSec) {
   state.gpsStopDisplacementM = gpsStop.displacementM;
   const recentlyBraked = state.lastBrakeAt > 0 && t - state.lastBrakeAt < RECENT_BRAKE_MS;
   const brakeContextMs = state.lastBrakeAt > 0 ? t - state.lastBrakeAt : null;
-  const hasBrakeContext = Number.isFinite(brakeContextMs) && brakeContextMs <= BRAKE_STOP_CONTEXT_MS;
+  const newBrake = hasBrakeAfterResume();
+  const hasBrakeContext = newBrake && Number.isFinite(brakeContextMs) && brakeContextMs <= BRAKE_STOP_CONTEXT_MS;
   if (!lowDynamics || !hasBrakeContext || sampleIntervalSec > SENSOR_GAP_SEC) {
     state.brakeLowDynamicsAt = 0;
     state.imuStopCandidateAt = 0;
@@ -1193,7 +1410,7 @@ function detectEvents(t, sampleIntervalSec) {
   }
   if (lowDynamics && hasBrakeContext) state.brakeLowDynamicsAt ||= t;
   const candidateSpeedLow = gpsFresh
-    ? state.gpsSpeedMs <= IMU_STOP_CANDIDATE_GPS_SPEED_MS
+    ? state.gpsSpeedMs <= IMU_STOP_CANDIDATE_GPS_SPEED_MS && hasStopFixAfterResume()
     : state.speedMs <= IMU_STOP_SPEED_MS;
   if (lowDynamics && hasBrakeContext && candidateSpeedLow) {
     if (!state.imuStopCandidateAt) {
@@ -1212,12 +1429,22 @@ function detectEvents(t, sampleIntervalSec) {
     state.imuStopCandidateAt = 0;
     state.imuStopEstimateAt = 0;
   }
-  const imuStopped = !gpsFresh && state.speedMs < IMU_STOP_SPEED_MS && recentlyBraked;
+  const imuStopped = !gpsFresh && state.speedMs < IMU_STOP_SPEED_MS && recentlyBraked && newBrake;
   const nearStopped = lowDynamics && (gpsStopped || imuStopped);
   const canAutoStop = state.autoMeasurementEnabled
     && state.measurementMode === "auto"
     && nowMs() - state.startedAt > 1500;
-  const showStopCandidate = canAutoStop && (nearStopped || (
+  const fix = state.gpsObservations.at(-1);
+  const speedAnchor = gpsFresh && fix?.source === "sensor" && fix.accuracy <= 15
+    && stopResumeGuard.allowsFix(fix.measuredAt)
+    && fix.timestamp === state.gpsTimestampMs && fix.receivedAt === state.gpsReceivedAt
+    && Number.isFinite(state.gpsAgeMs)
+    ? { at: fix.receivedAt - state.gpsAgeMs, speed: fix.speedMs }
+    : null;
+  const predictedStop = state.measurementMode === "auto" && brakeStopPreview.update(
+    t, state.longG, state.latG, state.yawRate, profile, speedAnchor,
+  );
+  const showStopCandidate = canAutoStop && (predictedStop || nearStopped || (
     gpsFresh && recentlyBraked && state.imuStopCandidateAt > 0
     && t - state.imuStopCandidateAt >= STOP_PREVIEW_HOLD_MS
   ));
@@ -1233,16 +1460,27 @@ function detectEvents(t, sampleIntervalSec) {
         && state.imuStopCandidateAt <= t
         && state.imuStopCandidateAt <= gpsEstimatedAt
         && gpsEstimatedAt - state.imuStopCandidateAt <= IMU_STOP_MAX_BACKDATE_MS;
-      const estimatedAt = imuCandidateUsable
+      const previousEstimateAt = imuCandidateUsable
         ? Math.max(state.imuStopEstimateAt, state.startedAt + 1500, gpsEstimatedAt - IMU_STOP_MAX_BACKDATE_MS)
         : gpsEstimatedAt;
+      const prediction = brakeStopPreview.assessCorrection(
+        gpsEstimatedAt, previousEstimateAt, state.startedAt + 1500, t,
+      );
+      const predictedAt = prediction.at;
+      const estimatedAt = predictedAt ?? previousEstimateAt;
+      const imuMethod = predictedAt !== null ? "+imu-prediction" : imuCandidateUsable ? "+imu-brake" : "";
       const stoppedAt = Math.max(state.startedAt + 1500, estimatedAt || t);
       state.lastStopCandidateAt = stoppedAt;
       stopRun(text.stopHold, stoppedAt, "STOP", {
-        method: `gps-${gpsStop.method}${imuCandidateUsable ? "+imu-brake" : ""}`,
+        method: `gps-${gpsStop.method}${imuMethod}`,
         evidenceOnsetAt: gpsStop.onsetAt,
-        imuEvidenceOnsetAt: imuCandidateUsable ? estimatedAt : null,
-        timingAdjustmentMs: imuCandidateUsable ? estimatedAt - gpsEstimatedAt : 0,
+        imuEvidenceOnsetAt: imuMethod ? estimatedAt : null,
+        timingAdjustmentMs: imuMethod ? estimatedAt - gpsEstimatedAt : 0,
+        prediction: {
+          reason: prediction.reason,
+          supportCount: prediction.supportCount,
+          gpsEstimateMs: Math.round(gpsEstimatedAt - state.startedAt),
+        },
         brakeContextMs: hasBrakeContext ? brakeContextMs : null,
       });
     } else {
@@ -1291,6 +1529,10 @@ function buildRawSample(t, sampleIntervalSec, phase) {
     startThresholdG: round(profile.startG, 4),
     gentleStartThresholdG: round(gentleStartThreshold(profile), 4),
     stationaryThresholdG: round(profile.stationaryG, 4),
+    stationaryYawRateDps: round(profile.stationaryYawRate, 2),
+    timingLongG: state.timingLongG,
+    timingLatG: state.timingLatG,
+    timingNoiseP95G: profile.timingNoiseP95G ?? null,
     gpsFresh: hasFreshGps(),
     gpsReliability: gpsReliability(),
     forwardAxisLocked: Boolean(state.forwardAxis),
@@ -1337,10 +1579,11 @@ function buildRawSample(t, sampleIntervalSec, phase) {
   };
 }
 
-function storePreStartSample(t, sampleIntervalSec) {
+function storePreStartSample(t, sampleIntervalSec, linearAvailable) {
   state.preStartSamples.push({
     t,
     sample: buildRawSample(t, sampleIntervalSec, "prestart"),
+    timingVector: linearAvailable && state.autoStartReady ? state.timingAcceleration : null,
   });
   const oldest = t - PRESTART_RETENTION_MS;
   while (state.preStartSamples.length
@@ -1617,6 +1860,8 @@ function stopManualMeasurement() {
 }
 
 function resetLiveSensorValues(preserveMotionFilter = false) {
+  brakeStopPreview.reset();
+  stopResumeGuard.reset();
   state.lastSampleAt = 0;
   state.lastStopCandidateAt = 0;
   state.lastBrakeAt = 0;
@@ -1641,6 +1886,8 @@ function resetLiveSensorValues(preserveMotionFilter = false) {
   state.gpsStopLatch = null;
   state.lastSensorGapSec = 0;
   state.zeroSpeedCandidateAt = 0;
+  state.timingLongG = null;
+  state.timingLatG = null;
   state.speedMs = 0;
   state.longG = 0;
   state.latG = 0;
@@ -1665,6 +1912,7 @@ function resetLiveSensorValues(preserveMotionFilter = false) {
   state.varianceSamples = [];
   if (!preserveMotionFilter) {
     state.filteredAcceleration = [0, 0, 0];
+    state.timingAcceleration = [0, 0, 0];
     state.vibrationEnergy = 0;
     state.vibrationG = 0;
   }
@@ -1730,12 +1978,12 @@ function gpsReliability() {
 
 function gpsReadyEvidence(t = nowMs()) {
   const empty = { confirmed: false, count: 0, dwellMs: 0, displacementM: null };
-  if (!hasFreshGps() || state.gpsSpeedMs >= GPS_STOP_SPEED_MS) return empty;
+  if (!hasFreshGps() || state.gpsSpeedMs > GPS_READY_MAX_SPEED_MS) return empty;
   const recent = state.gpsObservations.filter((observation) =>
     t - observation.receivedAt <= GPS_STOP_HISTORY_MS);
   const lowSpeed = [];
   for (let index = recent.length - 1; index >= 0; index -= 1) {
-    if (recent[index].speedMs >= GPS_STOP_SPEED_MS) break;
+    if (recent[index].speedMs > GPS_READY_MAX_SPEED_MS) break;
     lowSpeed.unshift(recent[index]);
   }
   if (lowSpeed.length < 2) return { ...empty, count: lowSpeed.length };
@@ -1772,15 +2020,23 @@ function gpsCreepEvidence(t) {
     && c.speedMs < GPS_STOP_SPEED_MS;
 }
 
+function hasStopFixAfterResume() {
+  if (stopResumeGuard.resumeAt === null) return true;
+  const latest = state.gpsObservations.at(-1);
+  return latest?.timestamp === state.gpsTimestampMs && latest.receivedAt === state.gpsReceivedAt
+    && stopResumeGuard.allowsFix(latest.measuredAt);
+}
+
 function gpsStopEvidence(t = nowMs()) {
   const empty = { confirmed: false, method: "", onsetAt: 0, count: 0, dwellMs: 0, displacementM: null };
-  if (!hasFreshGps() || state.gpsSpeedMs >= GPS_STOP_SPEED_MS) {
+  if (!hasFreshGps() || state.gpsSpeedMs >= GPS_STOP_SPEED_MS
+    || !hasStopFixAfterResume()) {
     state.gpsStopLatch = null;
     return empty;
   }
 
   const recent = state.gpsObservations.filter((observation) =>
-    t - observation.receivedAt <= GPS_STOP_HISTORY_MS);
+    t - observation.receivedAt <= GPS_STOP_HISTORY_MS && stopResumeGuard.allowsFix(observation.measuredAt));
   const lowSpeed = [];
   for (let index = recent.length - 1; index >= 0; index -= 1) {
     if (recent[index].speedMs >= GPS_STOP_SPEED_MS) break;
@@ -1870,8 +2126,9 @@ function onGpsPosition(position) {
   state.gpsLastAt = timestamp;
   state.gpsReceivedAt = nowMs();
   state.gpsTimestampMs = Number.isFinite(timestamp) ? timestamp : null;
+  const receivedWallMs = Date.now();
   state.gpsAgeMs = Number.isFinite(timestamp) && timestamp > 1_000_000_000_000
-    ? Math.max(0, Date.now() - timestamp)
+    ? Math.max(0, receivedWallMs - timestamp)
     : 0;
   state.gpsAccuracyM = accuracy;
   state.gpsLatitude = coords.latitude;
@@ -1891,6 +2148,8 @@ function onGpsPosition(position) {
     || timestamp > state.gpsObservations.at(-1).timestamp) {
     state.gpsObservations.push({
       receivedAt: state.gpsReceivedAt,
+      measuredAt: timestamp > 1_000_000_000_000 && timestamp <= receivedWallMs
+        ? state.gpsReceivedAt - state.gpsAgeMs : null,
       timestamp,
       speedMs,
       source: state.gpsSource,
@@ -2077,6 +2336,7 @@ function currentProfile() {
     deadbandG: Math.max(base.deadbandG, state.bikeProfile.deadbandG),
     stationaryG: state.bikeProfile.stationaryG,
     stationaryYawRate: state.bikeProfile.stationaryYawRate,
+    timingNoiseP95G: state.bikeProfile.timingNoiseP95G,
   };
 }
 
@@ -2093,11 +2353,15 @@ function applyDeadband(value, deadband) {
   return Math.abs(value) < deadband ? 0 : value;
 }
 
-function filterEngineVibration(acceleration, dt) {
-  const alpha = 1 - Math.exp(-dt / MOTION_LOW_PASS_TAU_SEC);
-  state.filteredAcceleration = state.filteredAcceleration.map((value, index) =>
+function lowPassVector(previous, acceleration, dt, tau) {
+  const alpha = 1 - Math.exp(-dt / tau);
+  return previous.map((value, index) =>
     value + alpha * (acceleration[index] - value)
   );
+}
+
+function filterEngineVibration(acceleration, dt) {
+  state.filteredAcceleration = lowPassVector(state.filteredAcceleration, acceleration, dt, MOTION_LOW_PASS_TAU_SEC);
   const residual = acceleration.map((value, index) => value - state.filteredAcceleration[index]);
   const residualEnergy = dotVector(residual, residual);
   const vibrationAlpha = 1 - Math.exp(-dt / VIBRATION_LEVEL_TAU_SEC);
@@ -2732,6 +2996,8 @@ function renderHistory() {
         "gps-dwell": "GPS滞留",
         "gps-strict+imu-brake": "GPS厳格+減速IMU",
         "gps-dwell+imu-brake": "GPS滞留+減速IMU",
+        "gps-strict+imu-prediction": "GPS厳格+IMU停止予測",
+        "gps-dwell+imu-prediction": "GPS滞留+IMU停止予測",
         "imu-fallback": "IMU",
         manual: "手動",
         "sensor-off": "Sensor OFF",
@@ -2871,7 +3137,7 @@ function runToCsv(run, includeRunMetadata = false) {
   ];
   const metadataHeader = includeRunMetadata ? "run_id,started_at_iso," : "";
   const metadata = includeRunMetadata ? [run.id, run.startedAtIso] : [];
-  const eventHeader = `${metadataHeader}section,time_ms,type,detail,long_g,lat_g,speed_kmh,gps_speed_kmh,gps_accuracy_m,gps_source,gps_reliability,latitude,longitude,gps_heading_deg,gps_timestamp_ms,gps_age_ms,bank_deg,gravity_bank_deg,yaw_rate,gyro_x_dps,gyro_y_dps,gyro_z_dps,roll_rate_dps,vibration_g,long_g_variance,lat_g_variance,kalman_variance,long_bias,lat_bias,yaw_bias,confidence,auto_stop_candidate,app_version,schema_version,phase,sensor_interval_ms,auto_start_ready,start_candidate_hold_ms,strong_start_candidate_hold_ms,start_threshold_g,gentle_start_threshold_g,stationary_threshold_g,gps_fresh,forward_axis_locked,gps_innovation_clipped,gravity_error_g,turn_consistency_deg,imu_innovation_clipped,gps_stop_evidence,gps_stop_observation_count,gps_stop_dwell_ms,gps_stop_displacement_m,gps_observation_sequence,data_quality_status,data_quality_score,data_quality_reasons,start_detection_mode,start_gps_speed_kmh,start_decision_latency_ms,stop_evidence_onset_time_ms,stop_confirmed_time_ms,stop_decision_latency_ms,stop_detection_method,stop_imu_evidence_onset_time_ms,stop_timing_adjustment_ms,stop_brake_context_ms,stop_gps_reliability,stop_gps_speed_kmh,stop_gps_accuracy_m,post_stop_capture_status,post_stop_finalized_by\n`;
+  const eventHeader = `${metadataHeader}section,time_ms,type,detail,long_g,lat_g,speed_kmh,gps_speed_kmh,gps_accuracy_m,gps_source,gps_reliability,latitude,longitude,gps_heading_deg,gps_timestamp_ms,gps_age_ms,bank_deg,gravity_bank_deg,yaw_rate,gyro_x_dps,gyro_y_dps,gyro_z_dps,roll_rate_dps,vibration_g,long_g_variance,lat_g_variance,kalman_variance,long_bias,lat_bias,yaw_bias,confidence,auto_stop_candidate,app_version,schema_version,phase,sensor_interval_ms,auto_start_ready,start_candidate_hold_ms,strong_start_candidate_hold_ms,start_threshold_g,gentle_start_threshold_g,stationary_threshold_g,gps_fresh,forward_axis_locked,gps_innovation_clipped,gravity_error_g,turn_consistency_deg,imu_innovation_clipped,gps_stop_evidence,gps_stop_observation_count,gps_stop_dwell_ms,gps_stop_displacement_m,gps_observation_sequence,data_quality_status,data_quality_score,data_quality_reasons,start_detection_mode,start_gps_speed_kmh,start_decision_latency_ms,stop_evidence_onset_time_ms,stop_confirmed_time_ms,stop_decision_latency_ms,stop_detection_method,stop_imu_evidence_onset_time_ms,stop_timing_adjustment_ms,stop_brake_context_ms,stop_gps_reliability,stop_gps_speed_kmh,stop_gps_accuracy_m,post_stop_capture_status,post_stop_finalized_by,stationary_yaw_threshold_dps,stop_prediction_reason,stop_prediction_gps_support_count,stop_gps_estimate_time_ms\n`;
   const eventRows = run.events.map((event) => [
     ...metadata,
     "event",
@@ -2928,6 +3194,14 @@ function runToCsv(run, includeRunMetadata = false) {
     "",
     "",
     ...qualityColumns,
+    "",
+    event.prediction?.reason ?? "",
+    fixed(event.prediction?.supportCount, 0),
+    fixed(event.prediction?.gpsEstimateMs, 0),
+    "",
+    "",
+    "",
+    event.type === "START" ? fixed(event.timingAdvanceMs, 0) : "",
   ].map(csvCell).join(","));
   const sampleRows = run.samples.map((sample) => [
     ...metadata,
@@ -2985,8 +3259,17 @@ function runToCsv(run, includeRunMetadata = false) {
     fixed(sample.gpsStopDisplacementM, 2),
     fixed(sample.gpsObservationSequence, 0),
     ...qualityColumns,
+    fixed(sample.stationaryYawRateDps, 2),
+    "",
+    "",
+    "",
+    fixed(sample.timingLongG, 4),
+    fixed(sample.timingLatG, 4),
+    fixed(sample.timingNoiseP95G, 4),
+    "",
   ].map(csvCell).join(","));
-  return eventHeader + eventRows.concat(sampleRows).join("\n");
+  const header = eventHeader.trimEnd() + ",timing_long_g,timing_lat_g,timing_noise_p95_g,start_timing_advance_ms\n";
+  return header + eventRows.concat(sampleRows).join("\n");
 }
 
 function runsToCsv(runs) {

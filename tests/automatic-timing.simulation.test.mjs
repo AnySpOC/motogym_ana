@@ -35,6 +35,21 @@ function launch(harness, vector = [0, 0.28, 0], gravity = [0, 0, 1]) {
 {
   const harness = createSimulationHarness();
   calibrateStationary(harness);
+  harness.gps(0.55);
+  harness.api.enableAutoMeasurement();
+  harness.runFor(1500, () => ({}), { gpsEveryMs: 500, gpsSpeed: 0.55 });
+  assert.equal(harness.api.state.autoStartReady, false, "slow traffic must not qualify as stationary READY");
+  harness.runFor(600, () => ({ rawY: 0.21 }), { gpsEveryMs: 300, gpsSpeed: 0.7 });
+  assert.equal(harness.api.state.mode, "armed", "acceleration while already crawling is not a new START");
+  harness.runFor(1100, () => ({}), { gpsEveryMs: 350, gpsSpeed: 0.2 });
+  assert.equal(harness.api.state.autoStartReady, true, "near-zero GPS noise must still allow READY");
+  launch(harness);
+  record("crawl-rejected-before-ready");
+}
+
+{
+  const harness = createSimulationHarness();
+  calibrateStationary(harness);
   armAtStandstill(harness);
   const feed = speed => {
     harness.gps(speed);
@@ -58,6 +73,32 @@ function launch(harness, vector = [0, 0.28, 0], gravity = [0, 0, 1]) {
   assert.match(start.detail, /低速前進候補/);
   assert.equal(start.estimatedTimeMs, 0);
   record("creep-observed-without-changing-start");
+}
+
+for (const scenario of ["continuous-launch", "missing-linear-signal", "already-moving"]) {
+  const harness = createSimulationHarness();
+  calibrateStationary(harness);
+  armAtStandstill(harness);
+  // Mimic a preceding shake separated from this launch by quiet samples.
+  harness.runFor(45, () => ({ rawY: 0.18 }));
+  harness.runFor(160);
+  assert.equal(harness.api.state.mode, "armed");
+  if (scenario === "already-moving") harness.gps(0.55);
+  const physicalOnsetAt = harness.clock;
+  for (let i = 0; i < 45 && harness.api.state.mode === "armed"; i++) {
+    harness.step({ rawY: 0.16, linearAvailable: scenario !== "missing-linear-signal" });
+  }
+  const { state } = harness.api;
+  assert.equal(state.mode, "running", "the accepted START decision is unchanged");
+  const start = state.events.find(event => event.type === "START");
+  assert.ok(state.startedAt >= physicalOnsetAt, "an isolated earlier shake must not move the start earlier");
+  if (scenario === "continuous-launch") {
+    assert.ok(start.timingAdvanceMs >= 50 && start.timingAdvanceMs <= 150,
+      `expected bounded START refinement, got ${start.timingAdvanceMs} ms`);
+  } else {
+    assert.equal(start.timingAdvanceMs, 0, "uncertain pre-start samples cannot move the timestamp");
+  }
+  record(`start-timing-${scenario}`, { advanceMs: start.timingAdvanceMs });
 }
 
 {
@@ -200,6 +241,126 @@ function launch(harness, vector = [0, 0.28, 0], gravity = [0, 0, 1]) {
     gpsIntervalsMs,
     stopLatencyMs: Math.round(latencyMs),
   });
+}
+
+{
+  const harness = createSimulationHarness();
+  calibrateStationary(harness);
+  armAtStandstill(harness);
+  launch(harness);
+  harness.runFor(1400, () => ({}), { gpsEveryMs: 400, gpsSpeed: 2 });
+  harness.runFor(500, () => ({ rawY: -0.18 }));
+  harness.gps(0.27);
+  harness.runFor(1000);
+  harness.gps(0.25);
+  harness.runFor(600);
+  let timingThresholdAt = null, estimateThresholdAt = null;
+  harness.runFor(550, () => {
+    const { state } = harness.api;
+    if (state.timingLongG >= 0.075) timingThresholdAt ??= harness.clock;
+    if (state.longG >= 0.075) estimateThresholdAt ??= harness.clock;
+    return { rawY: 0.14 };
+  });
+  assert.ok(timingThresholdAt !== null && estimateThresholdAt !== null);
+  assert.ok(estimateThresholdAt - timingThresholdAt >= 20, "the timing signal must lead the speed-model signal");
+  harness.gps(0.24);
+  harness.runFor(150, () => ({ rawY: 0.14 }));
+  harness.runFor(260);
+  const { state } = harness.api;
+  const startedAt = state.startedAt;
+  assert.equal(state.mode, "running", "re-acceleration invalidates already collected dwell fixes");
+  assert.equal(state.gpsStopObservationCount, 0);
+  harness.gps(0.04, { timestampOffsetMs: -300 });
+  harness.step();
+  assert.equal(state.gpsStopObservationCount, 0, "a late pre-resume fix cannot seed the next dwell");
+  const newStationaryFixAt = harness.clock;
+  harness.gps(0.03);
+  harness.runFor(1000);
+  assert.equal(state.mode, "running", "one new stationary fix is not sufficient");
+  harness.gps(0.02);
+  harness.step();
+  assert.equal(state.mode, "armed", "fresh stationary fixes re-enable normal STOP");
+  await harness.flushStorage();
+  const stop = harness.savedRuns()[0].events.find(event => event.type === "STOP");
+  assert.ok(Math.abs(startedAt + stop.estimatedTimeMs - newStationaryFixAt) < 2,
+    "the saved STOP must not backdate across re-acceleration");
+  const savedRun = harness.savedRuns()[0];
+  assert.ok(savedRun.samples.some(s => s.timingLongG > 0.08 && Number.isFinite(s.timingNoiseP95G)));
+  assert.match(harness.api.runToCsv(savedRun), /timing_long_g,timing_lat_g,timing_noise_p95_g/);
+  record("stop-vetoes-stale-gps-after-resume", { timingSignalLeadMs: Math.round(estimateThresholdAt - timingThresholdAt) });
+}
+
+{
+  const harness = createSimulationHarness();
+  calibrateStationary(harness);
+  armAtStandstill(harness);
+  launch(harness);
+  harness.runFor(1400, () => ({}), { gpsEveryMs: 400, gpsSpeed: 2 });
+  harness.runFor(500, () => ({ rawY: -0.18 }));
+  const firstFixAt = harness.clock;
+  const startedAt = harness.api.state.startedAt;
+  harness.gps(0.04);
+  harness.runFor(300);
+  harness.runFor(80, () => ({ rawY: 0.17 }));
+  harness.runFor(700);
+  harness.gps(0.03);
+  harness.step();
+  assert.equal(harness.api.state.mode, "armed", "a short shake must not invalidate STOP fixes");
+  await harness.flushStorage();
+  const stop = harness.savedRuns()[0].events.find(event => event.type === "STOP");
+  assert.ok(startedAt + stop.estimatedTimeMs <= firstFixAt + 2);
+  record("stop-stationary-shake-keeps-gps-evidence");
+}
+
+for (const scenario of ["backdate", "cancel", "crawl"]) {
+  const residualSpeed = scenario === "crawl" ? 0.6 : 0;
+  const harness = createSimulationHarness();
+  calibrateStationary(harness);
+  armAtStandstill(harness);
+  launch(harness);
+  harness.runFor(1400, () => ({}), { gpsEveryMs: 400, gpsSpeed: 2 });
+  const brakeG = 0.18;
+  harness.gps(brakeG * 9.80665 * 0.6 + residualSpeed);
+  harness.runFor(600, () => ({ rawY: -brakeG }));
+  harness.runFor(800);
+  const { state } = harness.api;
+  assert.equal(state.autoStopCandidate, residualSpeed === 0,
+    "IMU prediction should preview a stop but not a residual crawl before any low-speed GPS fix");
+  assert.equal(state.mode, "running");
+  assert.equal(state.events.some(event => event.type === "STOP"), false);
+  if (scenario === "backdate") {
+    const firstLowAt = harness.clock;
+    const startedAt = state.startedAt;
+    harness.gps(0.07);
+    harness.runFor(1000);
+    assert.equal(state.mode, "running", "one GPS fix must not confirm or save STOP");
+    harness.gps(0.08);
+    harness.step();
+    assert.equal(state.mode, "armed");
+    await harness.flushStorage();
+    const run = harness.savedRuns()[0];
+    const stop = run.events.find(event => event.type === "STOP");
+    assert.equal(stop?.detectionMethod, "gps-strict+imu-prediction");
+    assert.ok(startedAt + stop.estimatedTimeMs < firstLowAt - 300);
+    assert.ok(stop.confirmedTimeMs > stop.estimatedTimeMs);
+    assert.ok(stop.timingAdjustmentMs >= -3000);
+    assert.equal(stop.prediction.reason, "applied");
+    assert.equal(stop.prediction.supportCount, 2);
+    const csv = harness.api.runToCsv(run);
+    assert.match(csv, /stationary_yaw_threshold_dps,stop_prediction_reason,stop_prediction_gps_support_count,stop_gps_estimate_time_ms/);
+    const lines = csv.split("\n");
+    const columns = lines[0].split(",");
+    const stopValues = lines.find(line => /^event,\d+,STOP,/.test(line)).split(",");
+    assert.equal(stopValues.length, columns.length);
+    assert.equal(stopValues[columns.indexOf("stop_prediction_reason")], "applied");
+    assert.equal(stopValues[columns.indexOf("stop_prediction_gps_support_count")], "2");
+    assert.ok(run.samples.some(s => s.phase === "running" && s.stationaryYawRateDps >= 4));
+  } else if (scenario === "cancel") {
+    harness.gps(1.1);
+    harness.step();
+    assert.equal(state.autoStopCandidate, false, "contradictory GPS must cancel an IMU prediction");
+  }
+  record(`imu-prediction-${scenario}`);
 }
 
 for (const gpsDeliveryMs of [0, 150, 350]) {
@@ -421,7 +582,7 @@ for (const gpsDeliveryMs of [0, 150, 350]) {
   assert.ok(preStartSamples.length >= 250, "the saved run must include about five seconds before START");
   assert.ok(Math.min(...preStartSamples.map((sample) => sample.timeMs)) <= -4900);
   assert.ok(Math.min(...preStartSamples.map((sample) => sample.timeMs)) >= -5050);
-  assert.equal(firstRun.appVersion, "v47");
+  assert.equal(firstRun.appVersion, "v48");
   assert.equal(firstRun.schemaVersion, 12);
   assert.ok(firstRun.quality.metrics.startDecisionLatencyMs > 0);
   assert.ok(["good", "review"].includes(firstRun.quality.status));

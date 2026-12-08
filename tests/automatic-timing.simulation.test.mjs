@@ -618,7 +618,7 @@ for (const gpsDeliveryMs of [0, 150, 350]) {
   assert.ok(preStartSamples.length >= 250, "the saved run must include about five seconds before START");
   assert.ok(Math.min(...preStartSamples.map((sample) => sample.timeMs)) <= -4900);
   assert.ok(Math.min(...preStartSamples.map((sample) => sample.timeMs)) >= -5050);
-  assert.equal(firstRun.appVersion, "v49");
+  assert.equal(firstRun.appVersion, "v50");
   assert.equal(firstRun.schemaVersion, 12);
   assert.ok(firstRun.quality.metrics.startDecisionLatencyMs > 0);
   assert.ok(["good", "review"].includes(firstRun.quality.status));

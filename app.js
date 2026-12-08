@@ -1,5 +1,5 @@
 const G = 9.80665;
-const APP_VERSION = "v49";
+const APP_VERSION = "v50";
 const LOG_SCHEMA_VERSION = 12;
 const STOP_HOLD_MS = 950;
 const DB_NAME = "moto-gym-ana";
@@ -190,6 +190,7 @@ const state = {
   speedMs: 0,
   bankDeg: 0,
   gravityBankDeg: 0,
+  bankObservationMode: "axis-unlocked",
   yawRate: 0,
   longG: 0,
   latG: 0,
@@ -487,6 +488,15 @@ class MotionEkf {
   setSpeed(speedMs) {
     this.x[0] = Math.max(0, speedMs);
     this.p[0][0] = Math.max(this.p[0][0], 0.06);
+  }
+
+  resyncSpeed(speedMs) {
+    const bankDeg = this.x[4];
+    const bankVariance = this.p[4][4];
+    this.reset();
+    this.setSpeed(speedMs);
+    this.x[4] = bankDeg;
+    this.p[4][4] = Math.max(25, bankVariance);
   }
 
   update(measurement, dt) {
@@ -856,26 +866,27 @@ function handleMotionSample(sample) {
   const yawVariance = calibratedYawNoise ** 2
     * (1 + Math.min(2, (state.vibrationG / 0.5) ** 2))
     * gravityVarianceScale;
+  const rollPrediction = sampleIntervalSec <= STOP_RESUME_MAX_IMU_INTERVAL_SEC ? state.rollRate : 0;
+  const bankObservation = selectBankObservation(calibrated, cleanedLongG, cleanedLatG, state.rollRate,
+    state.vibrationG, state.bankDeg - rollPrediction * dt);
   const estimate = motionModel.update({
     longG: cleanedLongG,
     latG: cleanedLatG,
     yawRate: calibrated.yawRate,
-    bankDeg: calibrated.bankDeg,
-    rollRateDps: state.rollRate,
+    bankDeg: bankObservation.angle,
+    rollRateDps: rollPrediction,
     vibrationG: state.vibrationG,
     longVariance: 0.012 * vibrationVarianceScale,
     latVariance: 0.012 * vibrationVarianceScale,
     yawVariance,
-    bankVariance: BANK_OBSERVATION_VARIANCE * Math.exp(Math.min(
-      4,
-      BANK_DYNAMICS_SCALE * (Math.abs(cleanedLongG) + Math.abs(cleanedLatG) + state.vibrationG),
-    )) * gravityVarianceScale,
+    bankVariance: bankObservation.variance,
   }, dt);
   state.longG = estimate.longG;
   state.latG = estimate.latG;
   state.yawRate = estimate.yawRate;
   state.bankDeg = estimate.bankDeg;
-  state.gravityBankDeg = calibrated.bankDeg;
+  state.gravityBankDeg = calibrated.gravityBankValid ? calibrated.bankDeg : null;
+  state.bankObservationMode = bankObservation.mode;
   state.speedMs = estimate.speedMs;
   state.longBias = estimate.longBias;
   state.latBias = estimate.latBias;
@@ -922,8 +933,7 @@ function handleSensorGap(gapSec) {
 
 function resyncSpeedFromGps(reason) {
   if (!Number.isFinite(state.gpsSpeedMs)) return false;
-  motionModel.reset();
-  motionModel.setSpeed(state.gpsSpeedMs);
+  motionModel.resyncSpeed(state.gpsSpeedMs);
   state.speedMs = state.gpsSpeedMs;
   state.gpsInnovationClipped = false;
   state.gpsResyncPending = false;
@@ -976,10 +986,9 @@ function calibrateAndProjectSample(sample, t, dt) {
   maybeLockForwardAxis(horizontalAcceleration, t);
 
   if (state.forwardVector && state.lateralVector) {
-    const bankDeg = Math.atan2(
-      dotVector(gravity, state.lateralVector),
-      dotVector(gravity, state.gravityVector)
-    ) * RAD_TO_DEG;
+    const bankLateral = dotVector(gravity, state.lateralVector);
+    const bankVertical = dotVector(gravity, state.gravityVector);
+    const bankDeg = Math.atan2(bankLateral, bankVertical) * RAD_TO_DEG;
     return {
       longG: dotVector(acceleration, state.forwardVector),
       latG: dotVector(acceleration, state.lateralVector),
@@ -987,6 +996,8 @@ function calibrateAndProjectSample(sample, t, dt) {
       timingLatG: timingAvailable ? dotVector(state.timingAcceleration, state.lateralVector) : null,
       yawRate,
       bankDeg: Number.isFinite(bankDeg) ? bankDeg : sample.bankDeg,
+      gravityBankValid: sample.gravityAvailable !== false && sample.linearAvailable !== false
+        && gravityErrorG <= 0.15 && Math.hypot(bankLateral, bankVertical) >= 0.55,
       gravityErrorG,
     };
   }
@@ -999,6 +1010,23 @@ function calibrateAndProjectSample(sample, t, dt) {
   }
 
   return { longG: vectorLength(horizontalAcceleration), latG: 0, yawRate, bankDeg: 0, gravityErrorG };
+}
+
+function selectBankObservation(calibrated, longG, latG, rollRate, vibrationG, predictedBankDeg) {
+  if (!calibrated.gravityBankValid || !Number.isFinite(calibrated.bankDeg)) {
+    return { angle: null, variance: null, mode: state.forwardAxis ? "gyro-only" : "axis-unlocked" };
+  }
+  if (Math.abs(calibrated.yawRate) > 15 && Math.abs(calibrated.bankDeg - predictedBankDeg) > 8) {
+    return { angle: null, variance: null, mode: "gravity-rejected-turn" };
+  }
+  const accelPenalty = Math.exp(Math.min(4, BANK_DYNAMICS_SCALE * (Math.abs(longG) + Math.abs(latG) + vibrationG)));
+  const turnPenalty = 1 + Math.min(64, (calibrated.yawRate / 8) ** 2 + (rollRate / 35) ** 2);
+  const gravityPenalty = 1 + Math.min(8, (calibrated.gravityErrorG / 0.08) ** 2);
+  const penalty = accelPenalty * turnPenalty * gravityPenalty;
+  return {
+    angle: calibrated.bankDeg, variance: BANK_OBSERVATION_VARIANCE * penalty,
+    mode: penalty > 3 ? "gravity-downweighted" : "gravity-trusted",
+  };
 }
 
 function coordinatedTurnErrorDeg(speedMs, yawRateDps, bankDeg, rollRateDps) {
@@ -1573,7 +1601,8 @@ function buildRawSample(t, sampleIntervalSec, phase) {
       ? round(state.turnConsistencyDeg, 2)
       : null,
     bankDeg: round(state.bankDeg, 2),
-    gravityBankDeg: round(state.gravityBankDeg, 2),
+    gravityBankDeg: Number.isFinite(state.gravityBankDeg) ? round(state.gravityBankDeg, 2) : null,
+    bankObservationMode: state.bankObservationMode,
     yawRate: round(state.yawRate, 2),
     gyroX: round(state.rawGyroVector[0], 3),
     gyroY: round(state.rawGyroVector[1], 3),
@@ -1689,6 +1718,8 @@ function onDeviceMotion(event) {
   const linearAvailable = Boolean(linear && [linear.x, linear.y, linear.z].some(Number.isFinite));
   const acc = linearAvailable ? linear : accelerationIncludingGravity;
   const gravity = deriveGravityVector(linear, accelerationIncludingGravity, linearAvailable);
+  const gravityAvailable = ["x", "y", "z"].every(axis =>
+    Number.isFinite(linear?.[axis]) && Number.isFinite(accelerationIncludingGravity[axis]));
   const rotation = event.rotationRate || {};
   const rawX = (acc.x || 0) / G;
   const rawY = (acc.y || 0) / G;
@@ -1699,6 +1730,7 @@ function onDeviceMotion(event) {
     rawY,
     rawZ,
     linearAvailable,
+    gravityAvailable,
     gravityX: gravity[0] / G,
     gravityY: gravity[1] / G,
     gravityZ: gravity[2] / G,
@@ -1915,6 +1947,7 @@ function resetLiveSensorValues(preserveMotionFilter = false) {
   state.rollRate = 0;
   state.bankDeg = 0;
   state.gravityBankDeg = 0;
+  state.bankObservationMode = "axis-unlocked";
   state.observedBankDeg = 0;
   resetAxisCandidate();
   state.longBias = 0;
@@ -3259,6 +3292,7 @@ function runToCsv(run, includeRunMetadata = false) {
     "",
     event.type === "START" ? fixed(event.timingAdvanceMs, 0) : "",
     event.type === "STOP" ? event.gpsStopBasis ?? "" : "",
+    "",
   ].map(csvCell).join(","));
   const sampleRows = run.samples.map((sample) => [
     ...metadata,
@@ -3325,8 +3359,9 @@ function runToCsv(run, includeRunMetadata = false) {
     fixed(sample.timingNoiseP95G, 4),
     "",
     "",
+    sample.bankObservationMode ?? "",
   ].map(csvCell).join(","));
-  const header = eventHeader.trimEnd() + ",timing_long_g,timing_lat_g,timing_noise_p95_g,start_timing_advance_ms,stop_gps_time_basis\n";
+  const header = eventHeader.trimEnd() + ",timing_long_g,timing_lat_g,timing_noise_p95_g,start_timing_advance_ms,stop_gps_time_basis,bank_observation_mode\n";
   return header + eventRows.concat(sampleRows).join("\n");
 }
 

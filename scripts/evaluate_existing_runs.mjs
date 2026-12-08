@@ -132,6 +132,7 @@ function loadCsv(file, suppliedLines = null) {
       rollRateDps: number(cells, index, "roll_rate_dps"),
       bankDeg: number(cells, index, "bank_deg"),
       gravityBankDeg: number(cells, index, "gravity_bank_deg"),
+      bankObservationMode: cells[index.bank_observation_mode] || null,
       stationaryThresholdG: number(cells, index, "stationary_threshold_g"),
       stationaryYawThresholdDps: number(cells, index, "stationary_yaw_threshold_dps"),
       stationaryYawRateDps: number(cells, index, "stationary_yaw_threshold_dps") ?? 12,

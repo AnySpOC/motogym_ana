@@ -45,6 +45,17 @@ Gym Anaは、車体へ固定したiPhoneの内蔵センサーだけを利用し�
 | FR-11 | 保存走行のデータ品質を自動判定し、理由とともに出力できること |
 | FR-12 | JSONバックアップを検証して端末保存へ復元できること |
 
+### Automatic timing requirements
+
+| ID | 要求 |
+|---|---|
+| AUT-01 | 自動計測の操作を受理したら待機中と表示し、準備不足・GPS未受信・移動中・発進可能を区別する。GPS未受信だけで待機ボタンを拒否しない。 |
+| AUT-02 | 自動STARTは新しいGPSで静止を確認した後に限る。GPS未取得または移動中の待機はSTARTではない。 |
+| AUT-03 | IMUによる停止候補は未確定とし、再加速で解除する。自動STOPの確定・保存はGPSの停止確認を必要とする。 |
+| AUT-04 | 同一候補版のソフトウェア試験とiPhone実機試験を区別し、走行原本・映像・実測ラベルを公開しない。 |
+
+対応する[実装設計](CODE_DESIGN.md#automatic-timing-traceability)、[試験](SIMULATION_TESTS.md#automatic-timing-regression)、[運用](PRODUCT_RELEASE_READINESS.md#automatic-timing-runbook)を参照する。
+
 ### 3.2 非機能要求
 
 | ID | 要求 |
@@ -324,7 +335,6 @@ DeviceMotionのサンプル間隔が0.5秒を超えた場合は`GAP`を記録す
 かつ、GPSが2.5秒以内の観測で0.8 m/s未満
 かつ、異なるGPS観測が複数あり、0.15 m/s未満が0.9秒継続し、その間の位置変位が1.5 m以下
 または、0.8 m/s未満が2.2秒継続し、その間の位置変位が0.75 m以下
-または、GPSなしで推定速度0.35 m/s未満かつ3.5秒以内に減速を検出
 ```
 
 START時にも速度状態と速度関連共分散をゼロへ戻し、発進待ち中の積分値を走行へ持ち越さない。
@@ -339,7 +349,7 @@ START時にも速度状態と速度関連共分散をゼロへ戻し、発進待
 
 表のSTART Gとdeadband Gは個体学習がない場合の基準値である。Calibration成功後は車体個体学習値へ感度倍率と安全上下限を適用する。
 
-自動停止は低運動状態に加え、上記の複数GPS観測による停止根拠が成立し、START後1.5秒以上経過した場合に成立する。単一の低速GPS値では停止候補にしない。GPS停止根拠はそれ自体が継続確認を含むため、確定後の追加950 ms保持は行わない。v46では直近減速後の低運動IMU時刻をGPSで事後承認し、GPS推定より早く差が3秒以内の場合だけ計測終了時刻に使う。3秒上限は2.2秒のGPS位置滞留確認を含める。GPS推定より遅いIMU候補は終了時刻を後ろ倒しするため採用しない。候補がない場合、古すぎる場合、惰性走行が長い場合は、厳格停止で最初のほぼ0速度GPS観測、位置滞留で確定時刻を使う。GPSなしで推定速度と直前減速だけを使う場合は従来どおり950 ms保持する。候補状態とGPS停止診断は`auto_stop_candidate`、`gps_stop_evidence`、`gps_stop_observation_count`、`gps_stop_dwell_ms`、`gps_stop_displacement_m`へ保存する。
+自動STOPの確定・保存は、低運動状態と複数GPS観測による停止根拠がそろい、START後1.5秒を超えた場合に行う。早期候補はIMUだけで表示できるが、確定させない。GPS停止根拠には継続確認が含まれ、確定後に950 msを追加して待たない。既存の時刻補正はGPSで裏づけられた時刻を上限とし、GPS推定から3秒を超えてさかのぼらない。候補表示だけでは保存時刻を変更しない。GPSなしの自動STOPは行わず、完全に停車してから手動で終了できる。候補状態とGPS停止診断は`auto_stop_candidate`、`imu_first_stop_preview`、`gps_stop_evidence`、`gps_stop_observation_count`、`gps_stop_dwell_ms`、`gps_stop_displacement_m`へ保存する。
 
 自動STOPした走行はスナップショットをIndexedDBへ即時保存してから、AutoをONのまま新しい`armed`状態へ移る。同時にSTOP検出後5秒間のIMUとGPSを`poststop`診断サンプルとして前走へ追記し、同じ走行IDで保存を更新する。次走が5秒以内に始まっても、`poststop`は前走のタイム、最高速度、G集計から除外する。Sensor OFFまたは画面切替では取得済みの範囲までを`interrupted`として確定する。毎回GPS停止と低運動を600 ms再確認し、次の発進を新しい走行として記録する。手動停止、Sensor OFF、画面切替による`INTERRUPT`では自動再待機しない。
 

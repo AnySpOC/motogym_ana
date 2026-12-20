@@ -64,6 +64,7 @@ function createIndexedDb() {
 }
 
 function makeElement(selector, context2d) {
+  const listeners = new Map();
   return {
     className: "",
     classList: { add() {}, remove() {} },
@@ -74,12 +75,13 @@ function makeElement(selector, context2d) {
     checked: false,
     width: 960,
     height: 320,
-    addEventListener() {},
+    addEventListener(type, callback) { listeners.set(type, callback); },
+    click() { if (!this.disabled) listeners.get("click")?.({ type: "click", target: this }); },
     getContext: () => context2d,
   };
 }
 
-export function createSimulationHarness({ sampleHz = 60 } = {}) {
+export function createSimulationHarness({ sampleHz = 60, timers = {} } = {}) {
   let clock = 0;
   const epochMs = Date.parse("2026-10-18T00:00:00.000Z");
   const elements = new Map();
@@ -129,8 +131,8 @@ export function createSimulationHarness({ sampleHz = 60 } = {}) {
     cancelAnimationFrame() {},
     Blob: class {},
     URL: { createObjectURL: () => "blob:test", revokeObjectURL() {} },
-    setTimeout,
-    clearTimeout,
+    setTimeout: timers.setTimeout ?? setTimeout,
+    clearTimeout: timers.clearTimeout ?? clearTimeout,
   };
 
   let source = fs.readFileSync(new URL("../app.js", import.meta.url), "utf8");
@@ -143,7 +145,8 @@ export function createSimulationHarness({ sampleHz = 60 } = {}) {
     currentProfile, render, recoverStorage, getSaveQueue: () => runSaveQueue,
     createMotionEkf: () => new MotionEkf(),
     createBrakeStopPreview: () => new BrakeStopPreview(),
-    createStopResumeGuard: () => new StopResumeGuard(), runToCsv,
+    createStopResumeGuard: () => new StopResumeGuard(),
+    createImuFirstStopPreview: () => new ImuFirstStopPreview(), runToCsv,
     gpsBurstStopEvidence, updateGpsBurstQuiet, stopResumeGuard
   };\n`;
   vm.runInNewContext(source, sandbox, { filename: "app.js" });

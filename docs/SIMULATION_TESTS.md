@@ -30,6 +30,15 @@ npm run release:gate
 
 `model-selection.test.mjs`は、全日で安定して20%改善する候補を採用し、集計値だけ良く最新日を悪化させる候補、候補選択で未学習日だけ悪化する候補、日数・走行数不足を拒否する。実ログの候補採用には全体、日付leave-one-out、最新日ホールドアウト、out-of-fold日付ブートストラップの全ゲートを要求する。
 
+### Automatic timing regression
+
+| [要求ID](SYSTEM_DESIGN.md#automatic-timing-requirements) | CIで実行するシナリオ |
+|---|---|
+| AUT-01 | `auto-button-acknowledges-arming-and-gps-wait`、`measurement-readiness-and-calibration-retry`、`storage-recovery` |
+| AUT-02 | `missing-gps-guard`、`crawl-rejected-before-ready` |
+| AUT-03 | `imu-first-stop-preview-waits-for-gps`、`stop-vetoes-stale-gps-after-resume` |
+| AUT-04 | `npm run test:product` はソフトウェア試験を確認する。iPhone実機確認は[運用手順](PRODUCT_RELEASE_READINESS.md#automatic-timing-runbook)で別に行う。 |
+
 ## 3. 合成シナリオと合格基準
 
 | シナリオ | 入力 | 合格基準 |
@@ -51,7 +60,7 @@ npm run release:gate
 | Sensor OFF | Auto走行中にセンサー停止 | 走行を保存し、Autoを解除して再待機しない |
 | 取付方向3種 | 画面上、横向き、縦向き | 全方向でCalibrationとSTARTが成立 |
 
-START検出上限300 msは、100 msの前方向確定と100 msのSTART保持、および60 Hz量子化の余裕を含む。STOPは誤停止防止の950 ms保持を維持し、記録上の終了時刻は停止候補の先頭に戻す。
+強発進のSTART検出上限300 msは、100 msの前方向確定と100 msのSTART保持、および60 Hz量子化の余裕を含む。STOP試験では早期候補、GPSによる確定、保存時刻を分けて検証する。GPS停止根拠がそろった後の追加950 ms保持は行わない。
 
 ## 4. 試験の層
 

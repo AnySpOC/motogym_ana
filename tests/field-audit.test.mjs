@@ -12,7 +12,7 @@ const headers = [
 
 function runRows(id, mode, gpsSpeed, latency, quality = "good", reasons = "", stop = {}) {
   const common = [
-    id, "", "", "", "v50", "12", quality, reasons, mode, gpsSpeed, latency,
+    id, "", "", "", "v51", "12", quality, reasons, mode, gpsSpeed, latency,
     "1000", stop.method || "gps-strict", stop.imuTime || "", stop.adjustment || "0",
     stop.brakeContext || "", "high", "complete", "sensor-window",
   ];
@@ -29,8 +29,8 @@ function runRows(id, mode, gpsSpeed, latency, quality = "good", reasons = "", st
 
 function diagnosticRows(id) {
   return [
-    [id, "event", "NO_START", "", "v50", "12", "diagnostic", "NO_START_DIAGNOSTIC", "", "", "0", "", "", "", "", "", "", "", ""],
-    [id, "sample", "", "prestart", "v50", "12", "diagnostic", "NO_START_DIAGNOSTIC", "", "", "0", "", "", "", "", "", "", "", ""],
+    [id, "event", "NO_START", "", "v51", "12", "diagnostic", "NO_START_DIAGNOSTIC", "", "", "0", "", "", "", "", "", "", "", ""],
+    [id, "sample", "", "prestart", "v51", "12", "diagnostic", "NO_START_DIAGNOSTIC", "", "", "0", "", "", "", "", "", "", "", ""],
   ];
 }
 

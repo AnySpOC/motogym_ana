@@ -244,6 +244,15 @@ h1 {
   grid-column: span 2;
 }
 
+.measurement-feedback {
+  grid-column: 1 / -1;
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
 .select-control span {
   color: var(--muted);
   font-size: 0.78rem;

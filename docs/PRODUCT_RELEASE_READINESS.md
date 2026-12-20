@@ -65,6 +65,14 @@
 `node scripts/audit_visual_timing.mjs EVENTS.json LABELS.json BUILD_ID CLOCK_TOL_SEC DURATION_CLOCK_TOL_SEC`
 で発進・停止のペアを採点する。評価対象イベントには実際に使ったビルドの識別子を `buildId` として記録する。未検知のイベントは `appSec: null`、発進または停止が複数の映像にまたがる走行は別途同期して単一の映像時刻基準にそろえる。時計合わせはイベントの誤差を最小化するように調整しない。タイムの差分では固定オフセットを打ち消し、時計の進み方の差だけを `DURATION_CLOCK_TOL_SEC` に入れる。暫定ラベルは `--exploratory` でのみ使用でき、合格判定を出さない。実測原本、ラベル、結果は公開リポジトリに置かない。
 
+## Automatic timing runbook
+
+[AUT-01〜04](SYSTEM_DESIGN.md#automatic-timing-requirements)の実機確認は、候補版が表示されたiPhoneで停車中に行う。
+
+1. Sensor ONと補正完了を確認し、「自動計測を待機」を押す。待機中の表示が出れば操作は受理済み。GPS受信待ちなら開けた場所で、車体の停止待ちなら停車したまま発進待ち完了を確認する。
+2. 待機に入らない場合は、操作欄のメッセージ、準備状況、版番号を記録する。補正失敗や保存失敗は画面の案内に従い再試行する。保存データの削除やSafariのサイトデータ消去は初手にしない。
+3. 閉鎖コースで、自動START→減速→停止候補→GPSでSTOP確定→再待機を1走確認する。GPS欠測中に自動保存しないことも確認する。CSVと実機での見え方をローカルに残し、CI合格だけで実機確認済みとしない。
+
 ## App Store版の実装方針
 
 PWAは画面切替時にJavaScript実行が停止し得るため、ナビ併用を保証できない。製品版はSwift/SwiftUIでCore MotionとCore Locationを使用し、既存の判定モデルとCSV/JSON形式を移植する。単純なWebView包装では、バックグラウンド動作の改善にならず、App Storeの最低機能要件にも弱い。

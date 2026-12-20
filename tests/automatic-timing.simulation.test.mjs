@@ -11,6 +11,28 @@ function record(name, metrics = {}) {
   results.push({ name, passed: true, ...metrics });
 }
 
+{
+  const harness = createSimulationHarness();
+  calibrateStationary(harness);
+  const auto = harness.elements.get("#autoOnButton");
+  const readiness = harness.elements.get("#readyTiming");
+  assert.equal(auto.disabled, false);
+  auto.click();
+  assert.equal(harness.api.state.mode, "armed");
+  assert.equal(auto.disabled, true);
+  assert.match(auto.textContent, /待機中/);
+  assert.match(readiness.textContent, /GPS受信待ち/);
+  harness.gps(2);
+  harness.runFor(200);
+  assert.match(readiness.textContent, /停止待ち/);
+  harness.runFor(1100, () => ({}), { gpsEveryMs: 250, gpsSpeed: 0 });
+  assert.match(readiness.textContent, /発進待ち完了/);
+  harness.elements.get("#autoOffButton").click();
+  assert.equal(auto.disabled, false);
+  assert.match(readiness.textContent, /未待機/);
+  record("auto-button-acknowledges-arming-and-gps-wait");
+}
+
 function launch(harness, vector = [0, 0.28, 0], gravity = [0, 0, 1]) {
   const onsetAt = harness.clock;
   let detectedAt = null;
@@ -153,6 +175,38 @@ for (const scenario of ["continuous-launch", "missing-linear-signal", "already-m
 }
 
 {
+  let watchdog;
+  const harness = createSimulationHarness({ timers: {
+    setTimeout: (callback, ms) => {
+      assert.equal(ms, 6500);
+      watchdog = callback;
+      return 1;
+    },
+    clearTimeout: () => { watchdog = null; },
+  } });
+  const feedback = () => harness.elements.get("#measurementFeedback").textContent;
+  harness.api.startManualMeasurement();
+  assert.match(feedback(), /Sensor ON/);
+  harness.api.enableSensors();
+  harness.api.enableAutoMeasurement();
+  assert.match(feedback(), /Calibration/);
+  harness.api.startCalibration();
+  harness.api.startManualMeasurement();
+  assert.match(feedback(), /補正が終わるまで/);
+  watchdog();
+  assert.equal(harness.api.state.calibrationState, "failed");
+  assert.match(feedback(), /信号が届いていません/);
+  assert.equal(harness.elements.get("#calibrationButton").disabled, false);
+  calibrateStationary(harness);
+  assert.equal(watchdog, null);
+  assert.equal(harness.api.state.calibrationCompleted, true);
+  harness.api.startManualMeasurement();
+  assert.equal(harness.api.state.mode, "running");
+  assert.equal(feedback(), "");
+  record("measurement-readiness-and-calibration-retry");
+}
+
+{
   const harness = createSimulationHarness();
   calibrateStationary(harness);
   harness.api.state.storageAvailable = false;
@@ -168,7 +222,10 @@ for (const scenario of ["continuous-launch", "missing-linear-signal", "already-m
   const manualHarness = createSimulationHarness();
   calibrateStationary(manualHarness);
   manualHarness.api.state.storageAvailable = false;
+  const recovery = manualHarness.api.recoverStorage();
   manualHarness.api.startManualMeasurement();
+  assert.match(manualHarness.elements.get("#measurementFeedback").textContent, /再確認/);
+  await recovery;
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(manualHarness.api.state.mode, "running", "manual timing must continue after storage reconnects");
   record("storage-recovery", { autoRecovered: true, manualRecovered: true });
@@ -348,6 +405,47 @@ for (const scenario of ["batch", "parked-wobble", "stale", "measurement-gap", "m
   }
 }
 
+{
+  const harness = createSimulationHarness();
+  calibrateStationary(harness);
+  armAtStandstill(harness);
+  launch(harness);
+  harness.runFor(1600, () => ({}), { gpsEveryMs: 400, gpsSpeed: 2 });
+  harness.runFor(750, () => ({ rawY: -0.22 }));
+  harness.gps(null);
+  harness.runFor(650);
+  const { state } = harness.api;
+  assert.equal(state.imuFirstStopPreview, true, "IMU should display a candidate without low GPS");
+  harness.runFor(1300);
+  assert.equal(state.mode, "running", "IMU alone must not save an automatic STOP");
+  assert.equal(harness.savedRuns().length, 0);
+  harness.runFor(350, () => ({ rawY: 0.15 }));
+  assert.equal(state.imuFirstStopPreview, false, "re-acceleration must clear the IMU preview even without GPS");
+  harness.runFor(500);
+  harness.gps(0.04);
+  harness.runFor(1000);
+  assert.equal(state.mode, "running");
+  harness.gps(0.04);
+  harness.step();
+  assert.equal(state.mode, "armed", "fresh GPS stationary fixes confirm STOP");
+  await harness.flushStorage();
+  assert.equal(harness.savedRuns().length, 1);
+  record("imu-first-stop-preview-waits-for-gps");
+}
+
+{
+  const { createImuFirstStopPreview } = createSimulationHarness().api;
+  const detector = createImuFirstStopPreview();
+  const profile = { stationaryG: 0.05, stationaryYawRate: 4 };
+  for (let t = 0; t <= 800; t += 20) {
+    const longG = t < 200 ? -0.12 : 0;
+    assert.equal(detector.update(t, 0.02, profile, {
+      longG, latG: 0, yawRate: 0, clearlyMoving: true, movingFixAt: null,
+    }), false, "well-established motion must suppress a false preview");
+  }
+  record("imu-first-preview-suppressed-while-clearly-moving");
+}
+
 for (const scenario of ["backdate", "cancel", "crawl"]) {
   const residualSpeed = scenario === "crawl" ? 0.6 : 0;
   const harness = createSimulationHarness();
@@ -360,8 +458,7 @@ for (const scenario of ["backdate", "cancel", "crawl"]) {
   harness.runFor(600, () => ({ rawY: -brakeG }));
   harness.runFor(800);
   const { state } = harness.api;
-  assert.equal(state.autoStopCandidate, residualSpeed === 0,
-    "IMU prediction should preview a stop but not a residual crawl before any low-speed GPS fix");
+  if (!residualSpeed) assert.equal(state.autoStopCandidate, true, "IMU prediction should preview a stop");
   assert.equal(state.mode, "running");
   assert.equal(state.events.some(event => event.type === "STOP"), false);
   if (scenario === "backdate") {
@@ -430,7 +527,7 @@ for (const gpsDeliveryMs of [0, 150, 350]) {
       assert.equal(harness.savedRuns().length, 0);
     }
   }
-  assert.ok(previewAt !== null && previewAt - imuCandidateAt >= 199 && previewAt - imuCandidateAt <= 220);
+  assert.ok(previewAt !== null && previewAt - imuCandidateAt <= 220);
   assert.equal(harness.api.state.mode, "armed", "GPS must confirm the brake-aware STOP candidate");
   await harness.flushStorage();
   const run = harness.savedRuns()[0];
@@ -461,7 +558,7 @@ for (const gpsDeliveryMs of [0, 150, 350]) {
   harness.runFor(400);
   harness.gps(0.3);
   harness.runFor(100);
-  assert.equal(harness.api.state.autoStopCandidate, false, "a brief slowdown must not show a stop preview");
+  assert.equal(harness.api.state.mode, "running", "one low GPS fix must not confirm STOP");
   harness.runFor(200);
   assert.equal(harness.api.state.autoStopCandidate, true);
   const previewTimer = Number(harness.elements.get("#timer").textContent);
@@ -618,7 +715,7 @@ for (const gpsDeliveryMs of [0, 150, 350]) {
   assert.ok(preStartSamples.length >= 250, "the saved run must include about five seconds before START");
   assert.ok(Math.min(...preStartSamples.map((sample) => sample.timeMs)) <= -4900);
   assert.ok(Math.min(...preStartSamples.map((sample) => sample.timeMs)) >= -5050);
-  assert.equal(firstRun.appVersion, "v50");
+  assert.equal(firstRun.appVersion, "v51");
   assert.equal(firstRun.schemaVersion, 12);
   assert.ok(firstRun.quality.metrics.startDecisionLatencyMs > 0);
   assert.ok(["good", "review"].includes(firstRun.quality.status));

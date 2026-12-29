@@ -1,4 +1,4 @@
-const CACHE_NAME = "moto-gym-ana-v51";
+const CACHE_NAME = "moto-gym-ana-v52";
 const APP_SHELL = [
   "./",
   "./index.html",

@@ -50,8 +50,8 @@ Gym Anaは、車体へ固定したiPhoneの内蔵センサーだけを利用し�
 | ID | 要求 |
 |---|---|
 | AUT-01 | 自動計測の操作を受理したら待機中と表示し、準備不足・GPS未受信・移動中・発進可能を区別する。GPS未受信だけで待機ボタンを拒否しない。 |
-| AUT-02 | 自動STARTは新しいGPSで静止を確認した後に限る。GPS未取得または移動中の待機はSTARTではない。 |
-| AUT-03 | IMUによる停止候補は未確定とし、再加速で解除する。自動STOPの確定・保存はGPSの停止確認を必要とする。 |
+| AUT-02 | 自動STARTは新しいGPSとIMUで静止を確認した後に限る。GPS速度が欠測しても、良好な複数のGPS位置から静止を裏づけられる場合は発進を待てる。GPS未取得または移動中の待機はSTARTではない。 |
+| AUT-03 | IMUによる停止候補は未確定とし、再加速で解除する。自動STOPの確定・保存は複数のGPS測位による停止確認を必要とする。確定時の証拠が発進待ちの静止条件も満たしていれば、待機をやり直さず次走を待つ。 |
 | AUT-04 | 同一候補版のソフトウェア試験とiPhone実機試験を区別し、走行原本・映像・実測ラベルを公開しない。 |
 
 対応する[実装設計](CODE_DESIGN.md#automatic-timing-traceability)、[試験](SIMULATION_TESTS.md#automatic-timing-regression)、[運用](PRODUCT_RELEASE_READINESS.md#automatic-timing-runbook)を参照する。
@@ -351,7 +351,7 @@ START時にも速度状態と速度関連共分散をゼロへ戻し、発進待
 
 自動STOPの確定・保存は、低運動状態と複数GPS観測による停止根拠がそろい、START後1.5秒を超えた場合に行う。早期候補はIMUだけで表示できるが、確定させない。GPS停止根拠には継続確認が含まれ、確定後に950 msを追加して待たない。既存の時刻補正はGPSで裏づけられた時刻を上限とし、GPS推定から3秒を超えてさかのぼらない。候補表示だけでは保存時刻を変更しない。GPSなしの自動STOPは行わず、完全に停車してから手動で終了できる。候補状態とGPS停止診断は`auto_stop_candidate`、`imu_first_stop_preview`、`gps_stop_evidence`、`gps_stop_observation_count`、`gps_stop_dwell_ms`、`gps_stop_displacement_m`へ保存する。
 
-自動STOPした走行はスナップショットをIndexedDBへ即時保存してから、AutoをONのまま新しい`armed`状態へ移る。同時にSTOP検出後5秒間のIMUとGPSを`poststop`診断サンプルとして前走へ追記し、同じ走行IDで保存を更新する。次走が5秒以内に始まっても、`poststop`は前走のタイム、最高速度、G集計から除外する。Sensor OFFまたは画面切替では取得済みの範囲までを`interrupted`として確定する。毎回GPS停止と低運動を600 ms再確認し、次の発進を新しい走行として記録する。手動停止、Sensor OFF、画面切替による`INTERRUPT`では自動再待機しない。
+自動STOPした走行はスナップショットをIndexedDBへ保存し、AutoをONのまま新しい`armed`状態へ移る。発進待ちの静止条件も満たしたSTOPでは次走の発進待ちを即時成立させ、満たさない場合は静止を再確認する。同時にSTOP検出後5秒間のIMUとGPSを`poststop`診断サンプルとして前走へ追記し、同じ走行IDで保存を更新する。次走が5秒以内に始まっても、`poststop`は前走のタイム、最高速度、G集計から除外する。Sensor OFFまたは画面切替では取得済みの範囲までを`interrupted`として確定する。手動停止、Sensor OFF、画面切替による`INTERRUPT`では自動再待機しない。
 
 Auto待機中は直近5秒の推定値と判定診断値を固定長リングバッファへ保持する。START成立時はSTART候補先頭を0 msとして、発進前を負の`time_ms`で走行データへ移す。STARTしないままAuto OFF、Sensor OFF、画面切替となった場合は、直前5秒を`NO_START`イベント付きの`no-start`診断走行として保存する。待機中の診断サンプルは緯度・経度を保存しない。
 

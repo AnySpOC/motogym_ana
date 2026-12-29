@@ -35,8 +35,8 @@ npm run release:gate
 | [要求ID](SYSTEM_DESIGN.md#automatic-timing-requirements) | CIで実行するシナリオ |
 |---|---|
 | AUT-01 | `auto-button-acknowledges-arming-and-gps-wait`、`measurement-readiness-and-calibration-retry`、`storage-recovery` |
-| AUT-02 | `missing-gps-guard`、`crawl-rejected-before-ready` |
-| AUT-03 | `imu-first-stop-preview-waits-for-gps`、`stop-vetoes-stale-gps-after-resume` |
+| AUT-02 | `missing-gps-guard`、`crawl-rejected-before-ready`、`position-only-ready-*`（速度欠測、徐行、精度不足、古い・重複・一括配信の位置、READY後の失効） |
+| AUT-03 | `imu-first-stop-preview-waits-for-gps`、`stop-vetoes-stale-gps-after-resume`、`short-turnaround-*`、`two-run-auto-cycle`（STOP確定直後、新しいGPSを待たずに2走目START） |
 | AUT-04 | `npm run test:product` はソフトウェア試験を確認する。iPhone実機確認は[運用手順](PRODUCT_RELEASE_READINESS.md#automatic-timing-runbook)で別に行う。 |
 
 ## 3. 合成シナリオと合格基準

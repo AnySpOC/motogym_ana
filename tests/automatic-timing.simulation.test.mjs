@@ -57,6 +57,54 @@ function launch(harness, vector = [0, 0.28, 0], gravity = [0, 0, 1]) {
 {
   const harness = createSimulationHarness();
   calibrateStationary(harness);
+  harness.elements.get("#autoOnButton").click();
+  for (let i = 0; i < 3; i += 1) {
+    harness.gps(null);
+    harness.runFor(600);
+  }
+  assert.equal(harness.api.state.gpsSpeedMs, null, "position evidence must not invent zero speed");
+  assert.match(harness.elements.get("#readyGps").textContent, /静止位置を確認/);
+  assert.match(harness.elements.get("#readyTiming").textContent, /発進待ち完了/);
+  assert.match(harness.elements.get("#preflightSummary").textContent, /発進待ち完了/);
+  launch(harness);
+  harness.runFor(2000, () => ({}), { gpsEveryMs: 500, gpsSpeed: 2 });
+  harness.runFor(750, () => ({ rawY: -0.22 }));
+  for (let i = 0; i < 7; i += 1) {
+    harness.gps(null);
+    harness.runFor(500);
+  }
+  assert.equal(harness.api.state.mode, "running", "position-only READY must not confirm STOP");
+  assert.equal(harness.savedRuns().length, 0);
+  record("position-only-ready-starts-with-imu-but-cannot-stop");
+}
+
+for (const scenario of ["creeping", "poor-accuracy", "stale", "duplicate", "batched", "expired-after-ready"]) {
+  const harness = createSimulationHarness();
+  calibrateStationary(harness);
+  harness.elements.get("#autoOnButton").click();
+  const timestampMs = Date.now();
+  for (let i = 0; i < 3; i += 1) {
+    harness.gps(null, {
+      latitude: 35 + (scenario === "creeping" ? i * 0.000003 : 0),
+      accuracy: scenario === "poor-accuracy" ? 16 : 5,
+      timestampMs: scenario === "duplicate" ? timestampMs : undefined,
+      timestampOffsetMs: scenario === "stale" ? -3000 : scenario === "batched" ? (i - 3) * 600 : 0,
+    });
+    harness.runFor(scenario === "batched" ? 100 : 600);
+  }
+  if (scenario === "expired-after-ready") {
+    assert.equal(harness.api.state.autoStartReady, true);
+    harness.runFor(2700);
+  }
+  assert.equal(harness.api.state.autoStartReady, false, `${scenario} must not qualify as READY`);
+  harness.runFor(400, () => ({ rawY: 0.28 }));
+  assert.equal(harness.api.state.mode, "armed");
+  record(`position-only-ready-rejects-${scenario}`);
+}
+
+{
+  const harness = createSimulationHarness();
+  calibrateStationary(harness);
   harness.gps(0.55);
   harness.api.enableAutoMeasurement();
   harness.runFor(1500, () => ({}), { gpsEveryMs: 500, gpsSpeed: 0.55 });
@@ -715,7 +763,7 @@ for (const gpsDeliveryMs of [0, 150, 350]) {
   assert.ok(preStartSamples.length >= 250, "the saved run must include about five seconds before START");
   assert.ok(Math.min(...preStartSamples.map((sample) => sample.timeMs)) <= -4900);
   assert.ok(Math.min(...preStartSamples.map((sample) => sample.timeMs)) >= -5050);
-  assert.equal(firstRun.appVersion, "v51");
+  assert.equal(firstRun.appVersion, "v52");
   assert.equal(firstRun.schemaVersion, 12);
   assert.ok(firstRun.quality.metrics.startDecisionLatencyMs > 0);
   assert.ok(["good", "review"].includes(firstRun.quality.status));
@@ -739,8 +787,7 @@ for (const gpsDeliveryMs of [0, 150, 350]) {
   assert.ok(stopConfirmationMs >= 900 && stopConfirmationMs <= 1400,
     `STOP confirmation ${stopConfirmationMs} ms must include multi-observation GPS evidence`);
 
-  harness.runFor(800, () => ({}), { gpsEveryMs: 300, gpsSpeed: 0 });
-  assert.equal(harness.api.state.autoStartReady, true, "automatic rearm must reconfirm standstill");
+  assert.equal(harness.api.state.autoStartReady, true, "confirmed standstill must immediately prepare the next START");
   const secondStart = launch(harness);
   assert.ok(secondStart.latencyMs <= 300);
   assert.equal(harness.api.state.mode, "running", "the second run must start without another button press");
@@ -752,6 +799,41 @@ for (const gpsDeliveryMs of [0, 150, 350]) {
     savedRuns: saved.length,
     preStartSamples: preStartSamples.length,
   });
+}
+
+for (const scenario of ["quick-stop", "resume-before-evidence"]) {
+  const harness = createSimulationHarness();
+  calibrateStationary(harness);
+  armAtStandstill(harness);
+  launch(harness);
+  harness.runFor(1900, () => ({}), { gpsEveryMs: 400, gpsSpeed: 4 });
+  harness.runFor(650, () => ({ rawY: -0.22 }));
+  harness.runFor(350);
+  harness.gps(0.04);
+  harness.runFor(500);
+  assert.equal(harness.api.state.mode, "running", "one fix and 500 ms of evidence must not stop the run");
+  if (scenario === "resume-before-evidence") {
+    harness.runFor(180, () => ({ rawY: 0.23 }));
+    harness.gps(0.04, { timestampOffsetMs: -30 });
+    harness.runFor(250, () => ({ rawY: 0.23 }));
+    assert.equal(harness.api.state.mode, "running", "acceleration before a second fix must keep the run open");
+    assert.equal(harness.savedRuns().length, 0);
+  } else {
+    harness.runFor(180);
+    harness.gps(0.04);
+    harness.step();
+    assert.equal(harness.api.state.mode, "armed", "quiet braking plus two stopped fixes can confirm before 900 ms");
+    assert.equal(harness.api.state.autoStartReady, true);
+    assert.match(harness.elements.get("#readyTiming").textContent, /発進待ち完了/);
+    const secondStart = launch(harness);
+    assert.ok(secondStart.latencyMs <= 300);
+    await harness.flushStorage();
+    const firstRun = harness.savedRuns()[0];
+    assert.equal(firstRun.diagnostics.stopDetectionMethod, "gps-brake-strict");
+    assert.ok(firstRun.diagnostics.stopDecisionLatencyMs < 900);
+    assert.notEqual(harness.api.state.currentRunId, firstRun.id);
+  }
+  record(`short-turnaround-${scenario}`);
 }
 
 {

@@ -1,5 +1,5 @@
 const G = 9.80665;
-const APP_VERSION = "v51";
+const APP_VERSION = "v52";
 const LOG_SCHEMA_VERSION = 12;
 const DB_NAME = "moto-gym-ana";
 const DB_VERSION = 1;
@@ -46,7 +46,12 @@ const GPS_READY_EVIDENCE_MS = 500;
 const GPS_READY_MAX_SPEED_MS = 0.35;
 const GPS_READY_MAX_OBSERVATION_GAP_MS = 2000;
 const GPS_READY_MAX_DISPLACEMENT_M = 3;
+const GPS_READY_POSITION_MAX_ACCURACY_M = 10;
+const GPS_READY_POSITION_DWELL_MS = 1000;
+const GPS_READY_POSITION_MAX_DISPLACEMENT_M = 1.5;
+const GPS_READY_POSITION_DRIFT_M = 0.45;
 const GPS_STRICT_STOP_HOLD_MS = 900;
+const GPS_BRAKE_STOP_HOLD_MS = 650;
 const GPS_DWELL_HOLD_MS = 2200;
 const GPS_STOP_HISTORY_MS = 3500;
 const GPS_BURST_LATEST_FIX_MAX_AGE_MS = 750;
@@ -267,6 +272,7 @@ const state = {
   gpsFilterTimestampMs: null,
   gpsObservationSequence: 0,
   gpsObservations: [],
+  autoReadyPositions: [],
   gpsStopEvidence: false,
   gpsStopObservationCount: 0,
   gpsStopDwellMs: 0,
@@ -699,7 +705,7 @@ function addEvent(type, detail = "") {
   renderEvents();
 }
 
-function armTimer() {
+function armTimer({ confirmedStandstill = false } = {}) {
   state.startedAt = 0;
   state.stoppedAt = 0;
   resetLiveSensorValues(true);
@@ -713,9 +719,10 @@ function armTimer() {
   state.events = [];
   state.measurementMode = "auto";
   state.autoReadyCandidateAt = 0;
-  state.autoStartReady = false;
+  state.autoStartReady = confirmedStandstill;
   state.autoCreepCandidateAt = 0;
   state.autoStopCandidate = false;
+  state.autoReadyPositions = [];
   state.gpsObservations = [];
   state.gpsStopEvidence = false;
   state.gpsStopObservationCount = 0;
@@ -734,8 +741,9 @@ function armTimer() {
   state.stopGpsReliability = "none";
   state.stopGpsSpeedKmh = null;
   state.stopGpsAccuracyM = null;
-  setMode("armed", text.autoPreparing);
+  setMode("armed", confirmedStandstill ? text.armed : text.autoPreparing);
   addEvent("ARM", text.armDetail);
+  if (confirmedStandstill) addEvent("READY", "STOPの静止確認を引き継ぎ");
 }
 
 function startRun(mode = "auto", detail = text.startDetail, onsetAt = nowMs(), initialSpeedMs = 0, timingAdvanceMs = 0) {
@@ -863,7 +871,7 @@ function stopRun(reason = text.stopDetail, stoppedAt = nowMs(), eventType = "STO
   elements.timer.textContent = formatTime(state.stoppedAt - state.startedAt);
   saveCurrentRun(shouldRearmAuto);
   if (shouldRearmAuto) {
-    armTimer();
+    armTimer({ confirmedStandstill: decision.rearmReady === true });
   } else {
     state.measurementMode = "none";
   }
@@ -1437,7 +1445,9 @@ function detectEvents(t, sampleIntervalSec) {
       && Math.abs(state.latG) < profile.stationaryG
       && Math.abs(state.yawRate) < profile.stationaryYawRate;
     const gpsFresh = hasFreshGps();
-    const gpsStopped = gpsFresh && gpsReadyEvidence(t).confirmed;
+    const positionStopped = !gpsFresh && gpsReadyByPosition(t);
+    const gpsUsable = gpsFresh || positionStopped;
+    const gpsStopped = positionStopped || (gpsFresh && gpsReadyEvidence(t).confirmed);
     if (gpsFresh && gpsCreepEvidence(t)) state.autoCreepCandidateAt ||= t;
     else state.autoCreepCandidateAt = 0;
     const waitingLabel = state.autoCreepCandidateAt ? text.creepPreparing : text.armed;
@@ -1451,7 +1461,7 @@ function detectEvents(t, sampleIntervalSec) {
         }
       } else {
         state.autoReadyCandidateAt = 0;
-        setMode("armed", !gpsFresh ? text.gpsStandstill
+        setMode("armed", !gpsUsable ? text.gpsStandstill
           : state.autoCreepCandidateAt ? text.creepPreparing : text.autoPreparing);
       }
       state.startCandidateAt = 0;
@@ -1461,7 +1471,7 @@ function detectEvents(t, sampleIntervalSec) {
       return;
     }
     if (elements.rideState.textContent !== waitingLabel) setMode("armed", waitingLabel);
-    if (!gpsFresh || (state.gpsSpeedMs >= GPS_STOP_SPEED_MS && !state.startCandidateAt)) {
+    if (!gpsUsable || (state.gpsSpeedMs >= GPS_STOP_SPEED_MS && !state.startCandidateAt)) {
       state.autoStartReady = false;
       state.autoReadyCandidateAt = 0;
       state.startCandidateAt = 0;
@@ -1469,7 +1479,7 @@ function detectEvents(t, sampleIntervalSec) {
       state.startCandidateLastAt = 0;
       state.startCandidateVelocityMs = 0;
       resetForwardAxis();
-      setMode("armed", !gpsFresh ? text.gpsStandstill : text.gpsMoving);
+      setMode("armed", !gpsUsable ? text.gpsStandstill : text.gpsMoving);
       return;
     }
     if (state.longG > gentleStartG) {
@@ -1517,12 +1527,6 @@ function detectEvents(t, sampleIntervalSec) {
     && Math.abs(state.latG) < profile.stationaryG
     && Math.abs(state.yawRate) < profile.stationaryYawRate;
   const gpsFresh = hasFreshGps();
-  const gpsStop = gpsStopEvidence(t);
-  const gpsStopped = gpsFresh && gpsStop.confirmed;
-  state.gpsStopEvidence = gpsStopped;
-  state.gpsStopObservationCount = gpsStop.count;
-  state.gpsStopDwellMs = gpsStop.dwellMs;
-  state.gpsStopDisplacementM = gpsStop.displacementM;
   const recentlyBraked = state.lastBrakeAt > 0 && t - state.lastBrakeAt < RECENT_BRAKE_MS;
   const brakeContextMs = state.lastBrakeAt > 0 ? t - state.lastBrakeAt : null;
   const newBrake = hasBrakeAfterResume();
@@ -1553,10 +1557,19 @@ function detectEvents(t, sampleIntervalSec) {
     state.imuStopCandidateAt = 0;
     state.imuStopEstimateAt = 0;
   }
-  const nearStopped = lowDynamics && gpsStopped;
   const canAutoStop = state.autoMeasurementEnabled
     && state.measurementMode === "auto"
     && nowMs() - state.startedAt > 1500;
+  let gpsStop = gpsStopEvidence(t);
+  if (!gpsStop.confirmed && canAutoStop && hasBrakeContext && lowDynamics) {
+    gpsStop = gpsBrakeStopEvidence(t) ?? gpsStop;
+  }
+  const gpsStopped = gpsFresh && gpsStop.confirmed;
+  const nearStopped = lowDynamics && gpsStopped;
+  state.gpsStopEvidence = gpsStopped;
+  state.gpsStopObservationCount = gpsStop.count;
+  state.gpsStopDwellMs = gpsStop.dwellMs;
+  state.gpsStopDisplacementM = gpsStop.displacementM;
   const fix = state.gpsObservations.at(-1);
   const speedAnchor = gpsFresh && fix?.source === "sensor" && fix.accuracy <= 15
     && stopResumeGuard.allowsFix(fix.measuredAt)
@@ -1584,7 +1597,7 @@ function detectEvents(t, sampleIntervalSec) {
     setMode("running", showStopCandidate ? text.stopCandidate : text.running);
   }
   if (!nearStopped || !canAutoStop) return;
-  const gpsEstimatedAt = gpsStop.method === "strict" ? gpsStop.onsetAt : t;
+  const gpsEstimatedAt = ["strict", "brake-strict"].includes(gpsStop.method) ? gpsStop.onsetAt : t;
   const imuCandidateUsable = !gpsStop.basis && state.imuStopCandidateAt > 0
     && state.imuStopCandidateAt >= state.startedAt + 1500
     && state.imuStopCandidateAt <= t
@@ -1594,7 +1607,7 @@ function detectEvents(t, sampleIntervalSec) {
     ? Math.max(state.imuStopEstimateAt, state.startedAt + 1500, gpsEstimatedAt - IMU_STOP_MAX_BACKDATE_MS)
     : gpsEstimatedAt;
   const prediction = gpsStop.basis
-    ? { at: null, reason: "gps-burst-selected", supportCount: 0 }
+    ? { at: null, reason: gpsStop.method === "brake-strict" ? "gps-brake-selected" : "gps-burst-selected", supportCount: 0 }
     : brakeStopPreview.assessCorrection(gpsEstimatedAt, previousEstimateAt, state.startedAt + 1500, t);
   const predictedAt = prediction.at;
   const estimatedAt = predictedAt ?? previousEstimateAt;
@@ -1604,6 +1617,7 @@ function detectEvents(t, sampleIntervalSec) {
     method: `gps-${gpsStop.method}${imuMethod}`,
     evidenceOnsetAt: gpsStop.onsetAt,
     gpsStopBasis: gpsStop.basis ?? "gps-receipt",
+    rearmReady: gpsStop.method === "brake-strict" || gpsReadyEvidence(t).confirmed,
     imuEvidenceOnsetAt: imuMethod ? estimatedAt : null,
     timingAdjustmentMs: imuMethod ? estimatedAt - gpsEstimatedAt : 0,
     prediction: {
@@ -2057,6 +2071,7 @@ function startGps() {
       state.gpsSpeedMs = null;
       state.gpsAccuracyM = null;
       state.gpsSource = "none";
+      state.autoReadyPositions = [];
       render();
     },
     { enableHighAccuracy: true, maximumAge: 500, timeout: 12000 }
@@ -2068,6 +2083,7 @@ function stopGps() {
     navigator.geolocation.clearWatch(state.gpsWatchId);
   }
   state.gpsWatchId = null;
+  state.autoReadyPositions = [];
   state.gpsSpeedMs = null;
   state.gpsAccuracyM = null;
   state.gpsSource = "none";
@@ -2131,6 +2147,45 @@ function gpsReadyEvidence(t = nowMs()) {
     dwellMs,
     displacementM,
   };
+}
+
+function rememberAutoReadyPosition(coords, speedMs, timestamp, receivedWallMs) {
+  if (state.mode !== "armed") return;
+  const history = state.autoReadyPositions;
+  const previous = history.at(-1);
+  if (!Number.isFinite(timestamp) || (previous && timestamp <= previous.timestamp)) return;
+  const ageMs = receivedWallMs - timestamp;
+  if (ageMs < 0 || ageMs > GPS_FRESH_MS
+    || !Number.isFinite(coords.accuracy) || coords.accuracy > GPS_READY_POSITION_MAX_ACCURACY_M
+    || !Number.isFinite(coords.latitude) || !Number.isFinite(coords.longitude)
+    || (speedMs !== null && speedMs > GPS_READY_MAX_SPEED_MS)) {
+    state.autoReadyPositions = [];
+    return;
+  }
+  if (previous && (timestamp - previous.timestamp > GPS_READY_MAX_OBSERVATION_GAP_MS
+    || state.gpsReceivedAt - previous.receivedAt > GPS_READY_MAX_OBSERVATION_GAP_MS)) history.length = 0;
+  history.push({ timestamp, receivedAt: state.gpsReceivedAt, latitude: coords.latitude, longitude: coords.longitude });
+  while (history.length && timestamp - history[0].timestamp > GPS_STOP_HISTORY_MS) history.shift();
+  if (history.length > 12) history.shift();
+}
+
+function gpsReadyByPosition(t = nowMs()) {
+  const positions = state.autoReadyPositions;
+  const last = positions.at(-1);
+  if (!last || last.timestamp !== state.gpsTimestampMs
+    || t - last.receivedAt > GPS_FRESH_MS || Date.now() - last.timestamp > GPS_FRESH_MS) return false;
+  const distance = (a, b) => haversineMeters(a.latitude, a.longitude, b.latitude, b.longitude);
+  for (let i = positions.length - 2; i >= 0; i -= 1) {
+    const fix = positions[i];
+    if (positions.slice(i + 1).some((next) => distance(fix, next) > GPS_READY_POSITION_MAX_DISPLACEMENT_M)) break;
+    if (positions.length - i < 3 || last.timestamp - fix.timestamp < GPS_READY_POSITION_DWELL_MS
+      || last.receivedAt - fix.receivedAt < GPS_READY_POSITION_DWELL_MS) continue;
+    const net = distance(fix, last);
+    const path = positions.slice(i + 1).reduce((sum, p, index) => sum + distance(positions[i + index], p), 0);
+    if (net >= GPS_READY_POSITION_DRIFT_M && net >= 0.85 * path) return false;
+    return true;
+  }
+  return false;
 }
 
 function gpsCreepEvidence(t) {
@@ -2268,6 +2323,32 @@ function gpsStopEvidence(t = nowMs()) {
   };
 }
 
+function gpsBrakeStopEvidence(t) {
+  if (!hasFreshGps() || !state.forwardAxis || !state.brakeLowDynamicsAt || state.gpsBurstQuietAt === null
+    || state.gpsSource !== "sensor" || state.gpsSpeedMs >= GPS_STRICT_STOP_SPEED_MS
+    || Math.abs(state.timingLongG ?? state.longG) >= 0.055) return null;
+  const quietSince = Math.max(state.brakeLowDynamicsAt, state.gpsBurstQuietAt);
+  const observations = state.gpsObservations;
+  const last = observations.at(-1);
+  if (!last || last.timestamp !== state.gpsTimestampMs || last.receivedAt !== state.gpsReceivedAt
+    || last.measuredAt === null || t - last.measuredAt > GPS_BURST_LATEST_FIX_MAX_AGE_MS) return null;
+  const fits = (fix) => Number.isFinite(fix.measuredAt) && fix.measuredAt >= quietSince
+    && stopResumeGuard.allowsFix(fix.measuredAt) && fix.source === "sensor"
+    && fix.accuracy <= 10 && fix.speedMs < GPS_STRICT_STOP_SPEED_MS
+    && haversineMeters(fix.latitude, fix.longitude, last.latitude, last.longitude) <= GPS_DWELL_MAX_DISPLACEMENT_M;
+  if (!fits(last)) return null;
+  for (let i = observations.length - 2; i >= 0; i -= 1) {
+    const fix = observations[i];
+    const elapsed = last.measuredAt - fix.measuredAt;
+    if (elapsed > GPS_STOP_MAX_OBSERVATION_GAP_MS || !fits(fix)) break;
+    if (elapsed < GPS_BRAKE_STOP_HOLD_MS || last.receivedAt - fix.receivedAt < GPS_BRAKE_STOP_HOLD_MS) continue;
+    return { confirmed: true, method: "brake-strict", onsetAt: fix.measuredAt,
+      count: observations.length - i, dwellMs: elapsed, basis: "gps-measurement",
+      displacementM: haversineMeters(fix.latitude, fix.longitude, last.latitude, last.longitude) };
+  }
+  return null;
+}
+
 function onGpsPosition(position) {
   if (!state.sensorEnabled) return;
   const { coords, timestamp } = position;
@@ -2301,6 +2382,7 @@ function onGpsPosition(position) {
   state.gpsLatitude = coords.latitude;
   state.gpsLongitude = coords.longitude;
   state.gpsHeadingDeg = Number.isFinite(coords.heading) ? coords.heading : null;
+  rememberAutoReadyPosition(coords, speedMs, timestamp, receivedWallMs);
 
   if (speedMs === null || speedMs > GPS_MAX_SPEED_MS || accuracy > GPS_MAX_ACCURACY_M) {
     state.gpsSpeedMs = null;
@@ -2428,6 +2510,7 @@ function setReadiness(element, status, label) {
 
 function renderPreflight() {
   const snapshot = preflightSnapshot();
+  const positionReady = state.mode === "armed" && !snapshot.gpsFresh && gpsReadyByPosition();
   setReadiness(elements.readyVersion, "ready", `アプリ: ${APP_VERSION}`);
   setReadiness(elements.readySensor, snapshot.sensorEnabled ? "ready" : "waiting",
     `センサー: ${snapshot.sensorEnabled ? "ON" : "OFF"}`);
@@ -2435,8 +2518,10 @@ function renderPreflight() {
     `キャリブレーション: ${snapshot.calibrationCompleted ? "完了" : "未完了"}`);
   const gpsLabel = snapshot.gpsFresh
     ? `GPS: 有効 / 精度 ${snapshot.gpsAccuracyM?.toFixed(0) ?? "-"} m`
-    : `GPS: ${Number.isFinite(snapshot.gpsAgeMs) && snapshot.gpsAgeMs > GPS_FRESH_MS ? "時刻が古い" : "待機中"}`;
-  setReadiness(elements.readyGps, snapshot.gpsFresh ? "ready" : "waiting", gpsLabel);
+    : positionReady ? "GPS: 静止位置を確認（速度なし）"
+      : `GPS: ${Number.isFinite(snapshot.gpsAgeMs) && snapshot.gpsAgeMs > GPS_FRESH_MS ? "時刻が古い"
+        : state.autoReadyPositions.length ? "速度なし / 位置を確認中" : "待機中"}`;
+  setReadiness(elements.readyGps, snapshot.gpsFresh || positionReady ? "ready" : "waiting", gpsLabel);
   const storageLabel = !snapshot.storageAvailable
     ? "端末保存: 利用不可"
     : (snapshot.storagePersisted ? "端末保存: 永続化" : "端末保存: 利用可");
@@ -2446,7 +2531,8 @@ function renderPreflight() {
     ? "自動計測: 計測中"
     : (state.mode === "armed"
       ? `自動計測: ${state.autoCreepCandidateAt ? text.creepPreparing
-        : snapshot.autoStartReady ? "発進待ち完了" : !snapshot.gpsFresh ? "GPS受信待ち"
+        : snapshot.autoStartReady ? "発進待ち完了" : !snapshot.gpsFresh
+          ? (positionReady || state.autoReadyPositions.length ? "静止位置を確認中" : "GPS受信待ち")
           : state.gpsSpeedMs > GPS_READY_MAX_SPEED_MS ? "車体の停止待ち" : "静止GPS確認中"}`
       : "自動計測: 未待機");
   setReadiness(elements.readyTiming, timingReady ? "ready" : "waiting", timingLabel);
@@ -2454,7 +2540,7 @@ function renderPreflight() {
   const missing = [];
   if (!snapshot.sensorEnabled) missing.push("センサー");
   if (!snapshot.calibrationCompleted) missing.push("補正");
-  if (!snapshot.gpsFresh) missing.push("GPS");
+  if (!snapshot.gpsFresh && !positionReady) missing.push("GPS");
   if (!snapshot.storageAvailable) missing.push("保存");
   elements.preflightSummary.textContent = missing.length
     ? `準備待ち: ${missing.join(" / ")}`

@@ -66,7 +66,7 @@ const stopSoakEvidence = fs.existsSync("docs/generated/STOP_ROBUSTNESS_SOAK_LATE
 const softwareGatePassed = checks.every((check) => check.passed);
 const report = {
   generatedAt: new Date().toISOString(),
-  appVersion: "v52",
+  appVersion: "v53",
   softwareGatePassed,
   releaseStatus: softwareGatePassed ? "FIELD_VALIDATION_REQUIRED" : "SOFTWARE_GATE_FAILED",
   checks: checks.map((check) => ({
@@ -114,9 +114,9 @@ const report = {
     reason: "Automated tests cannot reproduce iOS suspension, real GPS multipath, or mount resonance.",
     required: [
       "30 seconds stationary with zero false STARTs",
-      "two consecutive v52 field smoke runs with automatic readiness, GPS-confirmed STOP, immediate rearm when supported, and independent persistence",
+      "two consecutive v53 field smoke runs with automatic readiness, GPS-confirmed STOP, immediate rearm when supported, and independent persistence",
       "START latency within 300 ms against video or an observer reference",
-      "the exported run reports appVersion v52, schemaVersion 12, START-time GPS and timing refinement, STOP GPS time basis, bank observation mode, and finalized post-STOP status",
+      "the exported run reports appVersion v53, schemaVersion 12, START-time GPS and timing refinement, STOP GPS time basis, bank observation mode, and finalized post-STOP status",
     ],
   },
 };
@@ -157,9 +157,9 @@ const markdown = `# リリース判定レポート
 自動試験は${softwareGatePassed ? "合格" : "不合格"}。製品リリースには次の実機確認が残る。
 
 1. 実車静止30秒で誤START 0件。
-2. v52で短い実機走行を2回続け、最初の発進待ち、STOP確定後の再待機、2走目のSTART、各走行の保存を確認。
+2. v53で短い実機走行を2回続け、最初の発進待ち、STOP確定後の再待機、2走目のSTART、各走行の保存を確認。
 3. 動画または観測基準に対するSTART遅延300 ms以内。
-4. 出力がappVersion v52、schemaVersion 12、START時GPSと時刻補正、STOPのGPS時刻基準、バンク観測状態、STOP後最終化状態を含む。
+4. 出力がappVersion v53、schemaVersion 12、START時GPSと時刻補正、STOPのGPS時刻基準、バンク観測状態、STOP後最終化状態を含む。
 
 合成試験はiOSのバックグラウンド停止、実GPSマルチパス、取付部の共振を再現しないため、自動試験合格だけで製品リリース可とは判定しない。
 `;

@@ -12,7 +12,7 @@ const headers = [
 
 function runRows(id, mode, gpsSpeed, latency, quality = "good", reasons = "", stop = {}) {
   const common = [
-    id, "", "", "", "v52", "12", quality, reasons, mode, gpsSpeed, latency,
+    id, "", "", "", "v53", "12", quality, reasons, mode, gpsSpeed, latency,
     "1000", stop.method || "gps-strict", stop.imuTime || "", stop.adjustment || "0",
     stop.brakeContext || "", "high", "complete", "sensor-window",
   ];
@@ -29,17 +29,17 @@ function runRows(id, mode, gpsSpeed, latency, quality = "good", reasons = "", st
 
 function diagnosticRows(id) {
   return [
-    [id, "event", "NO_START", "", "v52", "12", "diagnostic", "NO_START_DIAGNOSTIC", "", "", "0", "", "", "", "", "", "", "", ""],
-    [id, "sample", "", "prestart", "v52", "12", "diagnostic", "NO_START_DIAGNOSTIC", "", "", "0", "", "", "", "", "", "", "", ""],
+    [id, "event", "NO_START", "", "v53", "12", "diagnostic", "NO_START_DIAGNOSTIC", "", "", "0", "", "", "", "", "", "", "", ""],
+    [id, "sample", "", "prestart", "v53", "12", "diagnostic", "NO_START_DIAGNOSTIC", "", "", "0", "", "", "", "", "", "", "", ""],
   ];
 }
 
 const validCsv = [
   headers,
-  ...runRows("strong-1", "strong", "0.4", "190"),
+  ...runRows("strong-1", "strong", "0.4", "190", "good", "", { method: "gps-brake-strict" }),
   ...runRows("gentle-1", "gentle", "0.8", "620"),
   ...runRows("gentle-2", "gentle", "0.6", "610", "good", "", {
-    method: "gps-strict+imu-brake",
+    method: "gps-brake-strict+imu-brake",
     imuTime: "12000",
     adjustment: "-450",
     brakeContext: "900",
@@ -52,6 +52,7 @@ assert.equal(valid.runCount, 3);
 assert.equal(valid.recordCount, 4);
 assert.equal(valid.diagnosticCount, 1);
 assert.equal(valid.gentleRuns, 2);
+assert.equal(valid.runs.find((run) => run.id === "strong-1").passed, true);
 assert.equal(valid.runs.find((run) => run.id === "no-start-1").passed, null);
 
 const movingStartCsv = [

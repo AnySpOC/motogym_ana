@@ -146,7 +146,7 @@ export function createSimulationHarness({ sampleHz = 60, timers = {} } = {}) {
     createMotionEkf: () => new MotionEkf(),
     createBrakeStopPreview: () => new BrakeStopPreview(),
     createStopResumeGuard: () => new StopResumeGuard(),
-    createImuFirstStopPreview: () => new ImuFirstStopPreview(), runToCsv,
+    createImuFirstStopPreview: () => new ImuFirstStopPreview(), assessQuietStopCorrection, runToCsv,
     gpsBurstStopEvidence, updateGpsBurstQuiet, stopResumeGuard
   };\n`;
   vm.runInNewContext(source, sandbox, { filename: "app.js" });

@@ -2,7 +2,7 @@
 
 ## 1. 対象と方針
 
-本書はPWA版v52の実装構造を、ソースコードの責務、状態、データフロー、試験境界の観点で記述する。物理・観測モデルの数式と要求仕様は`SYSTEM_DESIGN.md`を正とし、本書はコードを変更するときの案内図とする。
+本書はPWA版v53の実装構造を、ソースコードの責務、状態、データフロー、試験境界の観点で記述する。物理・観測モデルの数式と要求仕様は`SYSTEM_DESIGN.md`を正とし、本書はコードを変更するときの案内図とする。
 
 設計上の優先順位は次の通りである。
 
@@ -108,7 +108,7 @@ DeviceMotion / DeviceOrientation / Geolocation
 |---|---|
 | AUT-01 | `enableAutoMeasurement` が `armTimer` で待機し、`ensureMeasurementReady` と `renderPreflight` が操作結果・GPS待機理由を表示する。 |
 | AUT-02 | `gpsReadyEvidence` と `detectEvents` が静止と発進を別々に判定する。速度が欠測した場合に限り、`gpsReadyByPosition` が精度10 m以内の新しい3点以上を測位・受信の両時刻で1秒以上確認する。点間1.5 m超や明らかな連続移動を除外し、IMU低運動と組み合わせる。位置を速度0としてフィルタやSTOPへ渡さない。 |
-| AUT-03 | `ImuFirstStopPreview` は表示のみ。`StopResumeGuard` が再加速前の低速測位を無効化する。制動後の静止中に直接速度0.15 m/s未満・精度10 m以内の測位が少なくとも2点あり、測位・受信の両間隔650 ms以上と変位0.75 m以内を満たす場合は `gpsBrakeStopEvidence` で早期確定できる。`stopRun` は発進待ちにも使える静止確認のみを `armTimer` へ渡す。 |
+| AUT-03 | `ImuFirstStopPreview` は単独でSTOPを確定しない。`StopResumeGuard` が再加速前の低速測位を無効化する。制動後の静止中に直接速度0.15 m/s未満・精度10 m以内の測位が少なくとも2点あり、測位・受信の両間隔650 ms以上と変位0.75 m以内を満たす場合は `gpsBrakeStopEvidence` で早期確定できる。確定後、速度予測による時刻補正が使えない場合は `assessQuietStopCorrection` が最終制動後のIMU静止と、その後の連続した直接GPS速度・全測位ペアの変位0.75 m以内を照合する。採用時は `imu-quiet-confirmed` を記録し、確定条件や再待機は変えない。 |
 | AUT-04 | CIとPagesは `scripts/release_gate.mjs` を実行する。実機ログ監査は別に実行する。 |
 
 ## 6. 推定器インターフェース

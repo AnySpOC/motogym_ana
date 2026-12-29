@@ -36,8 +36,10 @@ npm run release:gate
 |---|---|
 | AUT-01 | `auto-button-acknowledges-arming-and-gps-wait`、`measurement-readiness-and-calibration-retry`、`storage-recovery` |
 | AUT-02 | `missing-gps-guard`、`crawl-rejected-before-ready`、`position-only-ready-*`（速度欠測、徐行、精度不足、古い・重複・一括配信の位置、READY後の失効） |
-| AUT-03 | `imu-first-stop-preview-waits-for-gps`、`stop-vetoes-stale-gps-after-resume`、`short-turnaround-*`、`two-run-auto-cycle`（STOP確定直後、新しいGPSを待たずに2走目START） |
+| AUT-03 | `imu-first-stop-preview-waits-for-gps`、`stop-vetoes-stale-gps-after-resume`、`short-turnaround-*`、`two-run-auto-cycle`（STOP確定直後、新しいGPSを待たずに2走目START）、`quiet-stop-correction-requires-consistent-gps`（GPSが裏づけた静止候補だけを保存時刻に使用） |
 | AUT-04 | `npm run test:product` はソフトウェア試験を確認する。iPhone実機確認は[運用手順](PRODUCT_RELEASE_READINESS.md#automatic-timing-runbook)で別に行う。 |
+
+実機CSVの停止時刻補正は `node scripts/replay_quiet_stop.mjs <選択CSV>` でローカル再計算できる。元のSTOP確定時刻を固定して候補との差だけを出すため、アプリ全体の再生や映像基準の誤差測定ではない。GPSの位置は計算にだけ使い、出力しない。CSVと解析結果は公開しない。
 
 ## 3. 合成シナリオと合格基準
 

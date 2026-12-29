@@ -763,7 +763,7 @@ for (const gpsDeliveryMs of [0, 150, 350]) {
   assert.ok(preStartSamples.length >= 250, "the saved run must include about five seconds before START");
   assert.ok(Math.min(...preStartSamples.map((sample) => sample.timeMs)) <= -4900);
   assert.ok(Math.min(...preStartSamples.map((sample) => sample.timeMs)) >= -5050);
-  assert.equal(firstRun.appVersion, "v52");
+  assert.equal(firstRun.appVersion, "v53");
   assert.equal(firstRun.schemaVersion, 12);
   assert.ok(firstRun.quality.metrics.startDecisionLatencyMs > 0);
   assert.ok(["good", "review"].includes(firstRun.quality.status));
@@ -829,11 +829,31 @@ for (const scenario of ["quick-stop", "resume-before-evidence"]) {
     assert.ok(secondStart.latencyMs <= 300);
     await harness.flushStorage();
     const firstRun = harness.savedRuns()[0];
-    assert.equal(firstRun.diagnostics.stopDetectionMethod, "gps-brake-strict");
+    assert.equal(firstRun.diagnostics.stopDetectionMethod, "gps-brake-strict+imu-brake");
+    const stop = firstRun.events.find(event => event.type === "STOP");
+    assert.equal(stop.prediction.reason, "imu-quiet-confirmed");
+    assert.ok(stop.timingAdjustmentMs <= -150);
     assert.ok(firstRun.diagnostics.stopDecisionLatencyMs < 900);
     assert.notEqual(harness.api.state.currentRunId, firstRun.id);
   }
   record(`short-turnaround-${scenario}`);
+}
+
+{
+  const { assessQuietStopCorrection } = createSimulationHarness().api;
+  const fix = (measuredAt, speedMs, overrides = {}) => ({ measuredAt, speedMs,
+    source: "sensor", accuracy: 8, latitude: 35, longitude: 139, ...overrides });
+  const assess = (...fixes) => assessQuietStopCorrection(3000, 4100, 4100, 1500, 5100, fixes);
+  assert.equal(assess(fix(3500, 0.23), fix(4100, 0.14), fix(5000, 0.13))?.at, 3000);
+  assert.equal(assess(fix(3500, 0.65), fix(4100, 0.14), fix(5000, 0.13)), null, "GPS motion vetoes early dating");
+  assert.equal(assess(fix(3500, 0.22), fix(4100, 0.22), fix(5000, 0.16)), null, "crawl never reaches near zero");
+  assert.equal(assess(fix(3500, 0.18), fix(4100, 0.14, { latitude: 35.000004 }),
+    fix(5000, 0.13, { latitude: 34.999996 })), null, "near-zero speed cannot override movement between fixes");
+  assert.equal(assess(fix(3500, 0.18), fix(4100, 0.14, { measuredAt: null }),
+    fix(5000, 0.13, { source: 'position' })), null, "inferred speed or a fix with no clock cannot corroborate");
+  assert.equal(assess(fix(3500, 0.23), fix(4100, 0.14), fix(5000, 0.13, { latitude: 35.00002 })), null);
+  assert.equal(assess(fix(3500, 0.23), fix(4100, 0.14)), null, "stale GPS cannot justify correction");
+  record("quiet-stop-correction-requires-consistent-gps");
 }
 
 {

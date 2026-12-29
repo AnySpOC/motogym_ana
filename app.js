@@ -1,5 +1,5 @@
 const G = 9.80665;
-const APP_VERSION = "v52";
+const APP_VERSION = "v53";
 const LOG_SCHEMA_VERSION = 12;
 const DB_NAME = "moto-gym-ana";
 const DB_VERSION = 1;
@@ -67,6 +67,9 @@ const IMU_STOP_MAX_BACKDATE_MS = 3000;
 const IMU_STOP_MAX_GPS_DELIVERY_MS = 300;
 const STOP_PREVIEW_HOLD_MS = 200;
 const IMU_FIRST_PREVIEW_HOLD_MS = 250;
+const IMU_QUIET_STOP_MAX_FIRST_FIX_DELAY_MS = 1200;
+const IMU_QUIET_STOP_MAX_MEAN_SPEED_MS = 0.22;
+const IMU_QUIET_STOP_MIN_ADVANCE_MS = 150;
 const STOP_RESUME_HOLD_MS = 180;
 const STOP_RESUME_MAX_IMU_INTERVAL_SEC = 0.1;
 const SENSOR_GAP_SEC = 0.5;
@@ -480,6 +483,28 @@ class ImuFirstStopPreview {
 }
 
 const imuFirstStopPreview = new ImuFirstStopPreview();
+
+function assessQuietStopCorrection(quietAt, previousEstimateAt, gpsEstimatedAt, minAt, confirmedAt, observations) {
+  if (!Number.isFinite(quietAt) || quietAt < minAt || confirmedAt - quietAt > 3500
+    || previousEstimateAt - quietAt < IMU_QUIET_STOP_MIN_ADVANCE_MS
+    || gpsEstimatedAt - quietAt > IMU_STOP_MAX_BACKDATE_MS) return null;
+  const fixes = observations.filter(fix => Number.isFinite(fix.measuredAt) && fix.measuredAt >= quietAt);
+  if (fixes.length < 2 || fixes.at(-1) !== observations.at(-1)
+    || fixes[0].measuredAt - quietAt > IMU_QUIET_STOP_MAX_FIRST_FIX_DELAY_MS) return null;
+  const first = fixes[0];
+  const last = fixes.at(-1);
+  if (last.speedMs >= GPS_STRICT_STOP_SPEED_MS || last.measuredAt - first.measuredAt < GPS_READY_EVIDENCE_MS
+    || last.measuredAt > confirmedAt || confirmedAt - last.measuredAt > GPS_BURST_LATEST_FIX_MAX_AGE_MS
+    || fixes.some((fix, index) => fix.source !== "sensor" || !Number.isFinite(fix.accuracy) || fix.accuracy > 15
+      || !Number.isFinite(fix.speedMs) || fix.speedMs > IMU_STOP_CANDIDATE_GPS_SPEED_MS
+      || (index > 0 && (fix.measuredAt <= fixes[index - 1].measuredAt
+        || fix.measuredAt - fixes[index - 1].measuredAt > GPS_STOP_MAX_OBSERVATION_GAP_MS))
+      || fixes.slice(0, index).some(earlier => !(haversineMeters(
+        earlier.latitude, earlier.longitude, fix.latitude, fix.longitude,
+      ) <= GPS_DWELL_MAX_DISPLACEMENT_M)))
+    || fixes.reduce((sum, fix) => sum + fix.speedMs, 0) / fixes.length > IMU_QUIET_STOP_MAX_MEAN_SPEED_MS) return null;
+  return { at: quietAt, reason: "imu-quiet-confirmed", supportCount: fixes.length };
+}
 
 class StopResumeGuard {
   constructor() {
@@ -1606,12 +1631,19 @@ function detectEvents(t, sampleIntervalSec) {
   const previousEstimateAt = imuCandidateUsable
     ? Math.max(state.imuStopEstimateAt, state.startedAt + 1500, gpsEstimatedAt - IMU_STOP_MAX_BACKDATE_MS)
     : gpsEstimatedAt;
-  const prediction = gpsStop.basis
+  const speedPrediction = gpsStop.basis
     ? { at: null, reason: gpsStop.method === "brake-strict" ? "gps-brake-selected" : "gps-burst-selected", supportCount: 0 }
     : brakeStopPreview.assessCorrection(gpsEstimatedAt, previousEstimateAt, state.startedAt + 1500, t);
+  const quietCorrection = speedPrediction.at === null && state.imuFirstStopPreview && hasBrakeContext
+    && stopResumeGuard.allowsFix(imuFirstStopPreview.quietAt)
+    && fix?.receivedAt === state.gpsReceivedAt && fix.timestamp === state.gpsTimestampMs
+    ? assessQuietStopCorrection(imuFirstStopPreview.quietAt, previousEstimateAt, gpsEstimatedAt,
+      state.startedAt + 1500, t, state.gpsObservations) : null;
+  const prediction = quietCorrection ?? speedPrediction;
   const predictedAt = prediction.at;
   const estimatedAt = predictedAt ?? previousEstimateAt;
-  const imuMethod = predictedAt !== null ? "+imu-prediction" : imuCandidateUsable ? "+imu-brake" : "";
+  const imuMethod = prediction.reason === "imu-quiet-confirmed" ? "+imu-brake"
+    : predictedAt !== null ? "+imu-prediction" : imuCandidateUsable ? "+imu-brake" : "";
   const stoppedAt = Math.max(state.startedAt + 1500, estimatedAt || t);
   stopRun(text.stopHold, stoppedAt, "STOP", {
     method: `gps-${gpsStop.method}${imuMethod}`,
